@@ -2,10 +2,11 @@
 import logging
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.auth import AuthenticatedUser, require_user_scoped_storage
 from app.config import get_settings
 from app.models import AskRequest, AskResponse, DocumentInfo
 from app.pipeline import RAGPipeline
@@ -26,8 +27,8 @@ settings = get_settings()
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[o.strip() for o in settings.cors_origins.split(",")],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "DELETE"],
+    allow_headers=["Authorization", "Content-Type"],
 )
 
 
@@ -40,7 +41,6 @@ def health():
     p = pipe()
     return {
         "status": "ok",
-        "documents": len(p.documents()),
         "offline_mode": p.s.offline,
         "reranker": getattr(p.reranker, "name", None),
         "chat_model": None if p.s.offline else p.s.gemini_chat_model,
@@ -48,7 +48,10 @@ def health():
 
 
 @app.post("/api/documents", response_model=list[DocumentInfo])
-async def upload(files: list[UploadFile] = File(...)):
+async def upload(
+    files: list[UploadFile] = File(...),
+    _user: AuthenticatedUser = Depends(require_user_scoped_storage),
+):
     out = []
     for f in files:
         if not (f.filename or "").lower().endswith(".pdf"):
@@ -64,19 +67,25 @@ async def upload(files: list[UploadFile] = File(...)):
 
 
 @app.get("/api/documents", response_model=list[DocumentInfo])
-def list_documents():
+def list_documents(_user: AuthenticatedUser = Depends(require_user_scoped_storage)):
     return pipe().documents()
 
 
 @app.delete("/api/documents/{doc_id}")
-def delete_document(doc_id: str):
+def delete_document(
+    doc_id: str,
+    _user: AuthenticatedUser = Depends(require_user_scoped_storage),
+):
     if not pipe().delete_document(doc_id):
         raise HTTPException(404, "Document not found")
     return {"deleted": doc_id}
 
 
 @app.post("/api/ask", response_model=AskResponse)
-async def ask(req: AskRequest):
+async def ask(
+    req: AskRequest,
+    _user: AuthenticatedUser = Depends(require_user_scoped_storage),
+):
     if not pipe().documents():
         raise HTTPException(400, "Upload at least one PDF first")
     try:

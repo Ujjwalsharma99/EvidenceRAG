@@ -55,7 +55,17 @@ frontend/                   React + Vite UI
 
 ## Setup
 
-You need Python 3.10+, Node 18+, and a Gemini API key from https://aistudio.google.com/apikey.
+You need Python 3.10+, Node 22+, and a Gemini API key from https://aistudio.google.com/apikey. The current Supabase JS dependency requires Node 22 or newer.
+
+### Supabase authentication (Stage 3A)
+
+Create a Supabase project and configure email/password sign-in under **Authentication → Providers → Email**. For local development, add the frontend URL (for example `http://localhost:5173`) to **Authentication → URL Configuration → Redirect URLs**. If email confirmation is enabled, users must confirm their address before signing in.
+
+Copy `frontend/.env.example` to `frontend/.env` and set `VITE_SUPABASE_URL` and `VITE_SUPABASE_PUBLISHABLE_KEY` from the Supabase project's API settings. The publishable key is intended for browser use. Never use a secret or `service_role` key in a `VITE_` variable.
+
+Copy `backend/.env.example` to `backend/.env` and set `SUPABASE_URL` and `SUPABASE_PUBLISHABLE_KEY` to the same project values. The backend calls Supabase Auth's user endpoint to validate access tokens; it does not trust a user ID supplied by the browser. Keep any Gemini key in this backend-only file.
+
+The frontend sends the signed-in access token as a bearer token. `/api/health` is public. Document upload, listing, deletion, and question answering require authentication, but currently return HTTP 503 even for signed-in users. This is intentional: the shared local RAG index is disabled until Stage 3B adds per-user ownership and isolation. Do not enable shared document access for multiple users.
 
 ### 1. Backend
 
@@ -64,7 +74,7 @@ cd backend
 python -m venv .venv
 # Windows: .venv\Scripts\activate    macOS/Linux: source .venv/bin/activate
 pip install -r requirements-dev.txt
-cp .env.example .env          # then put your GEMINI_API_KEY in .env
+cp .env.example .env          # then set backend and Gemini configuration
 uvicorn app.main:app --reload --port 8000
 ```
 
@@ -80,21 +90,21 @@ npm install
 npm run dev
 ```
 
-Open http://localhost:5173, upload PDFs, and ask questions.
+Open http://localhost:5173 and register or sign in. Document features remain disabled until owner-scoped storage is implemented.
 
 ### Try it without an API key
 
-Set `OFFLINE=true` in `backend/.env`. Retrieval and the UI work the same; answers are extractive (best-matching sentences) instead of generated.
+Set `OFFLINE=true` in `backend/.env` to run the backend pipeline and tests without Gemini (hashing embeddings and extractive answers). The authenticated UI still keeps document operations disabled until Stage 3B adds owner-scoped storage.
 
 ## API
 
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/api/health` | status, model, reranker |
-| POST | `/api/documents` | upload one or more PDFs (`files` form field) |
-| GET | `/api/documents` | list indexed documents |
-| DELETE | `/api/documents/{doc_id}` | remove a document |
-| POST | `/api/ask` | `{"question": "...", "doc_ids": [...], "top_k": 6}` |
+| POST | `/api/documents` | authenticated; disabled with HTTP 503 until owner-scoped storage is available |
+| GET | `/api/documents` | authenticated; disabled with HTTP 503 until owner-scoped storage is available |
+| DELETE | `/api/documents/{doc_id}` | authenticated; disabled with HTTP 503 until owner-scoped storage is available |
+| POST | `/api/ask` | authenticated; disabled with HTTP 503 until owner-scoped retrieval is available |
 
 The `/api/ask` response includes `answer`, `citations` (document, page, snippet, support score), `sources` (with BM25, dense, RRF and rerank scores), `invalid_markers`, `uncited_sentences`, `faithfulness`, and `latency_ms`.
 

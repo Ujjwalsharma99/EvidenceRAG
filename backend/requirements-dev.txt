@@ -1,4 +1,3 @@
 -r requirements.txt
 pytest>=8.0
-httpx>=0.27
 reportlab>=4.0   # only to regenerate the sample PDFs

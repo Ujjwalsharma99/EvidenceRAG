@@ -94,15 +94,35 @@ def test_persistence(tmp_path):
 def test_api(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
 
+    from app import auth
+    from app.auth import AuthenticatedUser
     import app.main as main
+
     monkeypatch.setattr(main, "get_settings", lambda: Settings(offline=True, data_dir=tmp_path))
     with TestClient(main.app) as client:
-        assert client.post("/api/ask", json={"question": "anything here?"}).status_code == 400
+        health = client.get("/api/health")
+        assert health.status_code == 200 and health.json()["status"] == "ok"
+        assert "documents" not in health.json()
+
         pdf = SAMPLES / "urban_heat_study.pdf"
-        r = client.post("/api/documents", files=[("files", (pdf.name, pdf.read_bytes(), "application/pdf"))])
-        assert r.status_code == 200 and r.json()[0]["pages"] == 3
-        r = client.post("/api/ask", json={"question": "How much did cool roofs reduce rooftop temperatures?"})
-        body = r.json()
-        assert r.status_code == 200 and body["citations"] and "11" in body["answer"]
-        bad = client.post("/api/documents", files=[("files", ("x.txt", b"hi", "text/plain"))])
-        assert bad.status_code == 400
+        protected_calls = [
+            client.get("/api/documents"),
+            client.post("/api/documents", files=[("files", (pdf.name, pdf.read_bytes(), "application/pdf"))]),
+            client.post("/api/ask", json={"question": "anything here?"}),
+            client.delete("/api/documents/known-id"),
+        ]
+        assert [response.status_code for response in protected_calls] == [401, 401, 401, 401]
+
+        main.app.dependency_overrides[auth.get_current_user] = lambda: AuthenticatedUser(
+            id="123e4567-e89b-12d3-a456-426614174000"
+        )
+        try:
+            authenticated_calls = [
+                client.get("/api/documents"),
+                client.post("/api/documents", files=[("files", (pdf.name, pdf.read_bytes(), "application/pdf"))]),
+                client.post("/api/ask", json={"question": "anything here?"}),
+                client.delete("/api/documents/known-id"),
+            ]
+            assert [response.status_code for response in authenticated_calls] == [503, 503, 503, 503]
+        finally:
+            main.app.dependency_overrides.clear()

@@ -1,7 +1,7 @@
 import { useRef, useState } from "react";
 import { api } from "../api.js";
 
-export default function DocumentPanel({ docs, selected, setSelected, onChange }) {
+export default function DocumentPanel({ docs, selected, setSelected, onChange, disabled = false }) {
   const input = useRef(null);
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState("");
@@ -32,6 +32,18 @@ export default function DocumentPanel({ docs, selected, setSelected, onChange })
 
   const toggle = (id) =>
     setSelected((s) => (s.includes(id) ? s.filter((x) => x !== id) : [...s, id]));
+
+  if (disabled) {
+    return (
+      <aside className="sidebar">
+        <h3>Documents</h3>
+        <div className="access-pending">
+          <strong>Private indexing is coming</strong>
+          <p>Uploads and document access stay disabled until each account has an isolated index.</p>
+        </div>
+      </aside>
+    );
+  }
 
   return (
     <aside className="sidebar">

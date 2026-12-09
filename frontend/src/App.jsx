@@ -1,52 +1,31 @@
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { api } from "./api.js";
+import { useAuth } from "./AuthContext.jsx";
+import AuthScreen from "./AuthScreen.jsx";
 import DocumentPanel from "./components/DocumentPanel.jsx";
-import AnswerCard from "./components/AnswerCard.jsx";
-
-const EXAMPLES = [
-  "What are the main findings?",
-  "What limitations do the authors report?",
-  "Which methods were compared and how did they differ?",
-];
 
 export default function App() {
+  const { configured, session, loading: authLoading, signOut } = useAuth();
   const [health, setHealth] = useState(null);
-  const [docs, setDocs] = useState([]);
-  const [selected, setSelected] = useState([]);
-  const [question, setQuestion] = useState("");
-  const [history, setHistory] = useState([]);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState("");
-
-  const refresh = useCallback(async () => {
-    try {
-      const [h, d] = await Promise.all([api.health(), api.listDocuments()]);
-      setHealth(h);
-      setDocs(d);
-      setSelected((s) => s.filter((id) => d.some((x) => x.doc_id === id)));
-    } catch {
-      setHealth(null);
-    }
-  }, []);
 
   useEffect(() => {
-    refresh();
-  }, [refresh]);
+    let active = true;
+    api.health().then((result) => {
+      if (active) setHealth(result);
+    }).catch(() => {
+      if (active) setHealth(null);
+    });
+    return () => { active = false; };
+  }, []);
 
-  async function ask(q) {
-    const text = (q ?? question).trim();
-    if (text.length < 3 || loading) return;
-    setLoading(true);
-    setError("");
-    try {
-      const res = await api.ask(text, selected);
-      setHistory((h) => [res, ...h]);
-      setQuestion("");
-    } catch (e) {
-      setError(e.message);
-    } finally {
-      setLoading(false);
-    }
+  if (!configured) return <AuthScreen configured={false} />;
+  if (authLoading) {
+    return <main className="auth-shell"><div className="auth-card" role="status">Loading secure session…</div></main>;
+  }
+  if (!session) return <AuthScreen configured />;
+
+  async function logout() {
+    await signOut();
   }
 
   return (
@@ -61,54 +40,25 @@ export default function App() {
             ? `API online · ${health.offline_mode ? "offline mode" : health.chat_model} · reranker: ${health.reranker ?? "off"}`
             : "API offline: start the backend on :8000"}
         </div>
+        <div className="account-controls">
+          <span title={session.user.email}>{session.user.email}</span>
+          <button type="button" className="link" onClick={logout}>Sign out</button>
+        </div>
       </header>
 
-      <DocumentPanel docs={docs} selected={selected} setSelected={setSelected} onChange={refresh} />
+      <DocumentPanel docs={[]} selected={[]} setSelected={() => {}} disabled />
 
       <main className="main">
-        <form
-          className="ask"
-          onSubmit={(e) => {
-            e.preventDefault();
-            ask();
-          }}
-        >
-          <textarea
-            value={question}
-            onChange={(e) => setQuestion(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey) {
-                e.preventDefault();
-                ask();
-              }
-            }}
-            placeholder={docs.length ? "Ask a question about your documents…" : "Upload a PDF to get started"}
-            disabled={!docs.length}
-            rows={2}
-          />
-          <button type="submit" disabled={loading || !docs.length || question.trim().length < 3}>
-            {loading ? "Searching…" : "Ask"}
-          </button>
+        <section className="card access-notice">
+          <h2>Private workspace ready</h2>
+          <p>You are signed in. Document upload, listing, deletion, and question answering are paused until each user's data is isolated.</p>
+          <span className="badge warn">Personal document access is not enabled yet</span>
+        </section>
+        <form className="ask" onSubmit={(event) => event.preventDefault()}>
+          <textarea placeholder="Document questions will be available when private indexing is ready" disabled rows={2} />
+          <button type="submit" disabled>Ask</button>
         </form>
-        <div className="scope">
-          Searching {selected.length ? `${selected.length} selected document(s)` : `all ${docs.length} document(s)`}
-        </div>
-
-        {error && <div className="error">{error}</div>}
-
-        {!history.length && docs.length > 0 && (
-          <div className="examples">
-            {EXAMPLES.map((q) => (
-              <button key={q} onClick={() => ask(q)} disabled={loading}>
-                {q}
-              </button>
-            ))}
-          </div>
-        )}
-
-        {history.map((r, i) => (
-          <AnswerCard key={history.length - i} result={r} />
-        ))}
+        <div className="scope">Your documents and questions will be private to your account once owner-scoped storage is implemented.</div>
       </main>
     </div>
   );

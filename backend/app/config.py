@@ -33,11 +33,15 @@ class Settings(BaseSettings):
     use_reranker: bool = True
     reranker_model: str = "cross-encoder/ms-marco-MiniLM-L-6-v2"
 
+    # --- Supabase Auth ---
+    supabase_url: str = ""
+    supabase_publishable_key: str = ""
+
     # --- Offline mode (tests / demo without API key) ---
     offline: bool = False          # hashing embedder + extractive answerer
 
     # --- API ---
-    cors_origins: str = "http://localhost:5173"
+    cors_origins: str = "http://localhost:5173,http://127.0.0.1:5174,http://localhost:5174"
 
     @property
     def qdrant_path(self) -> Path:
