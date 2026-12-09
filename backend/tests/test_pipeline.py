@@ -1,0 +1,108 @@
+"""Offline tests: no API key or network needed."""
+from pathlib import Path
+
+import pytest
+
+from app.config import Settings
+from app.generation.citations import support_score, validate_citations
+from app.ingest.chunker import chunk_page, split_sentences
+from app.models import Chunk, RetrievedChunk
+from app.pipeline import RAGPipeline
+from app.retrieval.hybrid import reciprocal_rank_fusion
+from eval.metrics import recall_at_k, reciprocal_rank
+
+SAMPLES = Path(__file__).resolve().parent.parent / "eval" / "data" / "sample_docs"
+
+
+def _chunk(i: str, text: str = "x", page: int = 1) -> Chunk:
+    return Chunk(chunk_id=i, doc_id="d", doc_name="d.pdf", page=page, chunk_index=0, text=text)
+
+
+def test_split_sentences():
+    assert split_sentences("One fact here. Two facts there! Three?") == ["One fact here.", "Two facts there!", "Three?"]
+
+
+def test_chunk_size_and_overlap():
+    text = " ".join(f"Sentence number {i} has some words." for i in range(60))
+    chunks = chunk_page(text, size=200, overlap=60)
+    assert len(chunks) > 1
+    assert all(len(c) <= 200 for c in chunks)
+    # overlap: last sentence of a chunk starts the next one
+    assert chunks[0].split(". ")[-1].rstrip(".") in chunks[1]
+
+
+def test_rrf_prefers_items_ranked_high_in_both():
+    a, b, c = _chunk("a"), _chunk("b"), _chunk("c")
+    fused = reciprocal_rank_fusion([[a, b, c], [b, c, a]], k=60)
+    assert fused[0][0].chunk_id == "b"
+
+
+def test_metrics():
+    rel = {("d.pdf", 2)}
+    ranked = [("d.pdf", 1), ("d.pdf", 2)]
+    assert recall_at_k(ranked, rel, 1) == 0.0
+    assert recall_at_k(ranked, rel, 2) == 1.0
+    assert reciprocal_rank(ranked, rel) == 0.5
+
+
+def test_citation_validation_flags_invalid_and_unsupported():
+    src = [RetrievedChunk(**_chunk("a", "Cool roofs reduced rooftop temperatures by 11 degrees.").model_dump())]
+    good = validate_citations("Cool roofs reduced rooftop temperatures by 11 degrees [1].", src)
+    assert good["faithfulness"] == 1.0 and good["citations"][0].supported
+    bad = validate_citations("Bananas grow quickly on volcanic islands [1]. Something else entirely here [4].", src)
+    assert bad["invalid_markers"] == [4]
+    assert bad["faithfulness"] == 0.0
+    assert support_score("bananas volcanic islands", src[0].text) == 0.0
+
+
+@pytest.fixture
+def pipe(tmp_path):
+    p = RAGPipeline(Settings(offline=True, data_dir=tmp_path))
+    for pdf in sorted(SAMPLES.glob("*.pdf")):
+        p.ingest_pdf(pdf.read_bytes(), pdf.name)
+    yield p
+    p.close()
+
+
+def test_end_to_end_answer_is_cited(pipe):
+    assert len(pipe.documents()) == 3
+    res = pipe.ask("What share of lithium did hydrometallurgy recover?")
+    assert res.sources[0].doc_name == "battery_recycling_review.pdf"
+    assert "93" in res.answer and res.citations
+    assert res.invalid_markers == []
+
+
+def test_doc_filter_and_delete(pipe):
+    doc = next(d for d in pipe.documents() if d.doc_name == "sleep_memory_trial.pdf")
+    res = pipe.retriever.retrieve("lithium recovery", doc_ids=[doc.doc_id])
+    assert all(c.doc_id == doc.doc_id for c in res)
+    assert pipe.delete_document(doc.doc_id)
+    assert len(pipe.documents()) == 2
+
+
+def test_persistence(tmp_path):
+    s = Settings(offline=True, data_dir=tmp_path)
+    p = RAGPipeline(s)
+    pdf = next(SAMPLES.glob("*.pdf"))
+    p.ingest_pdf(pdf.read_bytes(), pdf.name)
+    p.close()
+    p2 = RAGPipeline(s)
+    assert len(p2.documents()) == 1 and p2.retriever.retrieve("study")
+    p2.close()
+
+
+def test_api(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    import app.main as main
+    monkeypatch.setattr(main, "get_settings", lambda: Settings(offline=True, data_dir=tmp_path))
+    with TestClient(main.app) as client:
+        assert client.post("/api/ask", json={"question": "anything here?"}).status_code == 400
+        pdf = SAMPLES / "urban_heat_study.pdf"
+        r = client.post("/api/documents", files=[("files", (pdf.name, pdf.read_bytes(), "application/pdf"))])
+        assert r.status_code == 200 and r.json()[0]["pages"] == 3
+        r = client.post("/api/ask", json={"question": "How much did cool roofs reduce rooftop temperatures?"})
+        body = r.json()
+        assert r.status_code == 200 and body["citations"] and "11" in body["answer"]
+        bad = client.post("/api/documents", files=[("files", ("x.txt", b"hi", "text/plain"))])
+        assert bad.status_code == 400

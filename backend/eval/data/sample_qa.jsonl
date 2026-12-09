@@ -1,0 +1,16 @@
+{"question": "How much hotter was the industrial district than the riverside parks?", "relevant": [{"doc": "urban_heat_study.pdf", "page": 1}]}
+{"question": "How is an urban heat island defined in the study?", "relevant": [{"doc": "urban_heat_study.pdf", "page": 1}]}
+{"question": "Why did cool roofs only slightly lower top-floor indoor temperature?", "relevant": [{"doc": "urban_heat_study.pdf", "page": 2}]}
+{"question": "What canopy cover made blocks cooler at pedestrian level?", "relevant": [{"doc": "urban_heat_study.pdf", "page": 3}]}
+{"question": "Which tree species was recommended and why?", "relevant": [{"doc": "urban_heat_study.pdf", "page": 3}]}
+{"question": "What happens to lithium in pyrometallurgy?", "relevant": [{"doc": "battery_recycling_review.pdf", "page": 1}]}
+{"question": "What share of lithium did hydrometallurgy recover in the pilot plant?", "relevant": [{"doc": "battery_recycling_review.pdf", "page": 2}]}
+{"question": "What is the wastewater problem with acid leaching of black mass?", "relevant": [{"doc": "battery_recycling_review.pdf", "page": 2}]}
+{"question": "How much energy does direct recycling save?", "relevant": [{"doc": "battery_recycling_review.pdf", "page": 3}]}
+{"question": "Why do the authors want battery passports?", "relevant": [{"doc": "battery_recycling_review.pdf", "page": 3}]}
+{"question": "How many students took part in the sleep trial and what did they learn?", "relevant": [{"doc": "sleep_memory_trial.pdf", "page": 1}]}
+{"question": "How much better was recall in the group that slept early?", "relevant": [{"doc": "sleep_memory_trial.pdf", "page": 2}]}
+{"question": "Which sleep stage best predicted recall?", "relevant": [{"doc": "sleep_memory_trial.pdf", "page": 2}]}
+{"question": "What effect did late-afternoon coffee have?", "relevant": [{"doc": "sleep_memory_trial.pdf", "page": 3}]}
+{"question": "What limitations did the sleep researchers report?", "relevant": [{"doc": "sleep_memory_trial.pdf", "page": 3}]}
+{"question": "Which interventions reduce heat in buildings and streets?", "relevant": [{"doc": "urban_heat_study.pdf", "page": 2}, {"doc": "urban_heat_study.pdf", "page": 3}]}

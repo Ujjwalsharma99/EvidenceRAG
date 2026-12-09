@@ -1,0 +1,57 @@
+# Python environments and caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Node dependencies and build output
+node_modules/
+frontend/dist/
+dist/
+build/
+out/
+.next/
+coverage/
+
+# Local environment files and credentials
+.env
+.env.*
+!.env.example
+**/.env
+**/.env.*
+!**/.env.example
+secrets/
+**/secrets/
+*.secret
+*.pem
+*.key
+credentials.json
+**/credentials.json
+*-credentials.json
+*service-account*.json
+
+# Local databases, uploaded/private data, and generated evaluation output
+backend/data/
+data/private/
+private_data/
+private/
+**/private/
+datasets/
+**/datasets/
+backend/eval/data/private/
+backend/eval/results/
+generated/
+outputs/
+output/
+*.sqlite
+*.sqlite3
+*.db
+*.log
+
+# OS/editor files
+.DS_Store
+.idea/
+.vscode/

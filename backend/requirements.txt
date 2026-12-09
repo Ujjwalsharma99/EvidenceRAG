@@ -1,0 +1,9 @@
+fastapi>=0.115
+uvicorn[standard]>=0.30
+python-multipart>=0.0.9
+pydantic-settings>=2.4
+pypdf>=5.0
+qdrant-client>=1.12
+rank-bm25>=0.2.2
+google-genai>=1.0
+sentence-transformers>=3.0   # cross-encoder reranker (pulls in PyTorch)
