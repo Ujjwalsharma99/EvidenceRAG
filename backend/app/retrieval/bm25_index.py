@@ -20,11 +20,14 @@ def tokenize(text: str) -> list[str]:
 class BM25Index:
     def __init__(self) -> None:
         self._chunks: list[Chunk] = []
+        self._terms: dict[str, list[str]] = {}
         self._bm25: BM25Okapi | None = None
 
-    def build(self, chunks: list[Chunk]) -> None:
+    def build(self, chunks: list[Chunk], lexical_terms: dict[str, list[str]] | None = None) -> None:
         self._chunks = list(chunks)
-        corpus = [tokenize(c.text) for c in self._chunks]
+        supplied = lexical_terms or {}
+        self._terms = {c.chunk_id: list(supplied.get(c.chunk_id) or tokenize(c.text)) for c in self._chunks}
+        corpus = [self._terms[c.chunk_id] for c in self._chunks]
         self._bm25 = BM25Okapi(corpus) if corpus else None
 
     def search(
@@ -41,7 +44,7 @@ class BM25Index:
         q = tokenize(query)
         if not q:
             return []
-        tenant_bm25 = BM25Okapi([tokenize(c.text) for c in allowed])
+        tenant_bm25 = BM25Okapi([self._terms[c.chunk_id] for c in allowed])
         scores = tenant_bm25.get_scores(q)
         ranked = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)
         out = []
@@ -50,7 +53,7 @@ class BM25Index:
             # With a one-user/small corpus BM25's IDF can be negative even for
             # a matching term. Keep lexical matches, but exclude zero-overlap
             # candidates instead of treating every negative score as a miss.
-            if not set(q).intersection(tokenize(c.text)):
+            if not set(q).intersection(self._terms[c.chunk_id]):
                 continue
             out.append((c, float(scores[i])))
             if len(out) >= top_k:

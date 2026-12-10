@@ -20,6 +20,9 @@ class Settings(BaseSettings):
     # --- Storage ---
     data_dir: Path = BASE_DIR / "data"
     qdrant_collection: str = "evidence_chunks"
+    qdrant_url: str = ""
+    qdrant_api_key: str = ""
+    qdrant_timeout_seconds: float = Field(default=10.0, gt=0, le=120)
 
     # --- Chunking ---
     chunk_size: int = 900          # characters per chunk
@@ -38,7 +41,7 @@ class Settings(BaseSettings):
     supabase_url: str = ""
     supabase_publishable_key: str = ""
     max_upload_mb: int = Field(default=50, ge=1, le=50)
-    enable_tenant_rag: bool = True
+    enable_tenant_rag: bool = False
 
     # --- Offline mode (tests / demo without API key) ---
     offline: bool = False          # hashing embedder + extractive answerer

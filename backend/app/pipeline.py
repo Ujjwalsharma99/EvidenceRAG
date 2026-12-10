@@ -14,7 +14,7 @@ from app.retrieval.bm25_index import BM25Index
 from app.retrieval.embeddings import Embedder, build_embedder
 from app.retrieval.hybrid import HybridRetriever
 from app.retrieval.reranker import Reranker, build_reranker
-from app.retrieval.vector_store import VectorStore
+from app.retrieval.vector_store import StoredChunk, VectorStore
 
 
 class ChunkStore:
@@ -71,6 +71,7 @@ class RAGPipeline:
         generator: AnswerGenerator | None = None,
         reranker: Reranker | None = None,
         persist: bool = True,
+        vectors: VectorStore | None = None,
     ):
         self.s = settings
         self.embedder = embedder or build_embedder(settings)
@@ -80,8 +81,15 @@ class RAGPipeline:
             settings.data_dir.mkdir(parents=True, exist_ok=True)
             settings.uploads_path.mkdir(parents=True, exist_ok=True)
         self.store = ChunkStore(settings.store_path if persist else None)
-        self.vectors = VectorStore(
-            settings.qdrant_path if persist else None, settings.qdrant_collection, self.embedder.dim
+        self._owns_vectors = vectors is None
+        self.vectors = vectors or VectorStore(
+            settings.qdrant_path if persist else None,
+            settings.qdrant_collection,
+            self.embedder.dim,
+            url=settings.qdrant_url,
+            api_key=settings.qdrant_api_key,
+            timeout=settings.qdrant_timeout_seconds,
+            model_version=self.embedder.model_version,
         )
         self.bm25 = BM25Index()
         self.bm25.build(list(self.store.chunks.values()))
@@ -116,10 +124,27 @@ class RAGPipeline:
         chunks = chunk_document(pages, doc_id, doc_name, self.s.chunk_size, self.s.chunk_overlap, owner_id)
         vectors = self.embedder.embed_documents([f"{doc_name}\n{c.text}" for c in chunks])
         with self._lock:
-            self.vectors.upsert(chunks, vectors)
+            self.vectors.upsert_document(chunks, vectors, owner_id=owner_id)
             self.store.add(doc_id, max(p for p, _ in pages), chunks)
             self.bm25.build(list(self.store.chunks.values()))
         return DocumentInfo(doc_id=doc_id, doc_name=doc_name, pages=max(p for p, _ in pages), chunks=len(chunks))
+
+    def load_indexed_chunks(self, chunks: list[StoredChunk], owner_id: str, doc_ids: list[str]) -> None:
+        """Restore BM25/citation text from Qdrant payloads without touching PDFs."""
+        allowed_ids = set(doc_ids)
+        if any(item.chunk.owner_id != owner_id or item.chunk.doc_id not in allowed_ids for item in chunks):
+            raise ValueError("Stored index contains a document outside the verified owner selection")
+        if len({item.chunk.chunk_id for item in chunks}) != len(chunks):
+            raise ValueError("Stored index contains duplicate chunk IDs")
+        self.store.chunks = {item.chunk.chunk_id: item.chunk for item in chunks}
+        self.store.pages = {
+            doc_id: max((item.chunk.page for item in chunks if item.chunk.doc_id == doc_id), default=0)
+            for doc_id in doc_ids
+        }
+        self.bm25.build(
+            list(self.store.chunks.values()),
+            {item.chunk.chunk_id: item.lexical_terms for item in chunks},
+        )
 
     def delete_document(self, doc_id: str) -> bool:
         with self._lock:
@@ -156,4 +181,5 @@ class RAGPipeline:
         )
 
     def close(self) -> None:
-        self.vectors.close()
+        if self._owns_vectors:
+            self.vectors.close()

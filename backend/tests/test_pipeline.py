@@ -134,6 +134,60 @@ def test_mixed_document_answers_keep_claims_with_their_own_supported_sources():
     }
 
 
+def test_persistent_index_reuse_avoids_pdf_parse_and_document_reembedding(tmp_path, monkeypatch):
+    import app.pipeline as pipeline_module
+    from app.retrieval.embeddings import HashingEmbedder
+    from app.retrieval.vector_store import VectorStore
+
+    class CountingEmbedder(HashingEmbedder):
+        def __init__(self):
+            super().__init__()
+            self.document_calls = 0
+            self.query_calls = 0
+
+        def embed_documents(self, texts):
+            self.document_calls += len(texts)
+            return super().embed_documents(texts)
+
+        def embed_query(self, text):
+            self.query_calls += 1
+            return super().embed_query(text)
+
+    settings = Settings(offline=True, data_dir=tmp_path)
+    owner = "123e4567-e89b-12d3-a456-426614174000"
+    doc_id = "323e4567-e89b-12d3-a456-426614174002"
+    path = tmp_path / "persistent-qdrant"
+    store = VectorStore(path, settings.qdrant_collection, 384, model_version="hashing-bow-v1")
+    first_embedder = CountingEmbedder()
+    indexer = RAGPipeline(settings, embedder=first_embedder, persist=False, vectors=store)
+    original_parse = pipeline_module.parse_pdf
+    parser_calls = []
+    monkeypatch.setattr(pipeline_module, "parse_pdf", lambda data: (parser_calls.append(1), original_parse(data))[1])
+    pdf_path = SAMPLES / "urban_heat_study.pdf"
+    info = indexer.ingest_pdf_bytes(pdf_path.read_bytes(), pdf_path.name, doc_id, owner)
+    assert first_embedder.document_calls == info.chunks
+    assert parser_calls == [1]
+    indexer.close()
+    store.close()
+
+    restored_store = VectorStore(path, settings.qdrant_collection, 384, model_version="hashing-bow-v1")
+    query_embedder = CountingEmbedder()
+    reader = RAGPipeline(settings, embedder=query_embedder, persist=False, vectors=restored_store)
+    stored = restored_store.load_chunks(owner, [doc_id])
+    reader.load_indexed_chunks(stored, owner, [doc_id])
+    try:
+        first = reader.ask("How much did cool roofs reduce rooftop temperatures?", owner_id=owner, doc_ids=[doc_id])
+        second = reader.ask("What happened to rooftop temperature under cool roofs?", owner_id=owner, doc_ids=[doc_id])
+        assert first.citations and first.citations[0].supported
+        assert second.sources
+        assert parser_calls == [1]
+        assert query_embedder.document_calls == 0
+        assert query_embedder.query_calls == 2
+    finally:
+        reader.close()
+        restored_store.close()
+
+
 @pytest.fixture
 def pipe(tmp_path):
     p = RAGPipeline(Settings(offline=True, data_dir=tmp_path))

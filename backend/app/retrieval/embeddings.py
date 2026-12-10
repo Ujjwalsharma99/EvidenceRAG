@@ -10,6 +10,7 @@ from app.config import Settings
 
 class Embedder(Protocol):
     dim: int
+    model_version: str
 
     def embed_documents(self, texts: list[str]) -> list[list[float]]: ...
     def embed_query(self, text: str) -> list[float]: ...
@@ -35,6 +36,7 @@ class GeminiEmbedder:
         self.client = genai.Client(api_key=settings.gemini_api_key)
         self.model = settings.gemini_embed_model
         self.dim = settings.embed_dim
+        self.model_version = self.model
 
     def _embed(self, texts: list[str], task: str) -> list[list[float]]:
         out: list[list[float]] = []
@@ -70,6 +72,7 @@ class HashingEmbedder:
 
     def __init__(self, dim: int = 384):
         self.dim = dim
+        self.model_version = "hashing-bow-v1"
 
     def _vec(self, text: str) -> list[float]:
         v = [0.0] * self.dim

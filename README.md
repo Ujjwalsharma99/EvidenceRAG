@@ -8,7 +8,7 @@ Upload research PDFs, ask questions, and get answers where **every claim is cite
 PDF ─► pypdf (page text) ─► sentence-aware chunking (900 chars, 150 overlap, page-locked)
                                    │
                  ┌─────────────────┴──────────────────┐
-           BM25 index (rank-bm25)          Gemini embeddings ─► Qdrant (local mode)
+           BM25 index (rank-bm25)          embeddings ─► Qdrant (local or Cloud)
                  └──────── Reciprocal Rank Fusion ─────┘
                                    │
                     Cross-encoder reranker (MiniLM)
@@ -38,7 +38,7 @@ backend/
     ingest/pdf_parser.py    page-level text extraction
     ingest/chunker.py       sentence-aware chunking with overlap
     retrieval/embeddings.py Gemini embedder (+ offline hashing embedder)
-    retrieval/vector_store.py  Qdrant (embedded, on-disk)
+    retrieval/vector_store.py  Qdrant (embedded or remote, owner-filtered)
     retrieval/bm25_index.py BM25 keyword index
     retrieval/hybrid.py     RRF fusion + reranking
     retrieval/reranker.py   cross-encoder (+ lexical fallback)
@@ -73,13 +73,19 @@ The frontend sends the signed-in access token as a bearer token. `/api/health` i
 
 The versioned migration at `supabase/migrations/20261210120000_private_documents.sql` creates `public.documents` with a foreign key to `auth.users`, owner-only CRUD policies, and a private `research-pdfs` bucket restricted to PDF objects under `{user_id}/{document_id}.pdf`. It has been applied to the EvidenceRAG Supabase project. The Python `SupabaseDocumentStore` uses only the verified user's access token and the publishable key; it does not use a service-role key.
 
-### Stage 3B Part 2A: tenant-isolated RAG
+### Stage 3B Part 2A and Stage 4A: tenant-isolated durable indexing
 
-Uploads are validated and streamed to private Supabase Storage. The server records the verified owner, sets processing status, extracts and chunks PDF text, then marks indexing ready or failed. The application creates a fresh in-memory Qdrant/BM25 pipeline for each request, populated only with that authenticated user's ready PDFs. Owner filters are also enforced inside BM25, Qdrant, fusion, reranking, answer context, and citation validation. User-selected document IDs are resolved against that user's RLS-protected records.
+Uploads are validated and streamed to private Supabase Storage. The server derives the owner from the verified Supabase session, extracts/chunks the PDF once, computes document embeddings, writes them to Qdrant, verifies a per-document index manifest, and only then marks the metadata `ready`. Qdrant points contain the owner ID, document/chunk IDs, page, extracted text, lexical tokens, embedding model version, and dimension. Deterministic point IDs make retries replace the same points instead of duplicating them.
 
-**Persistence limit:** Supabase Storage and document metadata are durable, but the API's Qdrant vectors and BM25 index are request-local and are discarded after each request. Every question downloads and re-embeds the user's PDFs. This is an isolation-first integration path, not a scalable or production-durable index. Do not rely on local Qdrant files for Render Free. Before production, use a managed/durable Qdrant deployment, add an `owner_id` payload index and mandatory owner filter to every vector operation, and move indexing to a bounded background job with retries and persisted processing state. Add per-user corpus quotas and rate limits before allowing broad public signups; `MAX_UPLOAD_MB` is only a per-file cap.
+On a question, the API resolves requested document IDs through the user's RLS-protected metadata, checks each ready document's Qdrant manifest, and scrolls only those owner/document-filtered chunk payloads. It rebuilds the request's BM25 view from the stored lexical tokens, embeds only the new query, then preserves dense retrieval, BM25, RRF, reranking, and citation validation. The PDF is not downloaded, parsed, chunked, or document-embedded again for each question. Restart recovery rehydrates the chunk text and BM25 corpus from Qdrant payloads. No new Supabase schema migration is required.
 
-`MAX_UPLOAD_MB` sets the per-file upload ceiling (1–50 MB; default 50 MB, also the Storage bucket limit). `ENABLE_TENANT_RAG=false` keeps authenticated document routes fail-closed with HTTP 503; set it to `true` only after the schema and owner-isolation tests are verified. Do not add a Supabase secret or `service_role` key to either environment file.
+Qdrant collections are separated by embedding model version and vector dimension. Offline hashing vectors use `hashing-bow-v1` with 384 dimensions; Gemini vectors use the configured Gemini embedding model and `EMBED_DIM`. Changing the model/dimension uses a separate collection and existing documents must be re-indexed before they can be queried from that collection. The authenticated `POST /api/documents/{doc_id}/reindex` route retries or repairs one document from the caller's own private PDF. If an expected manifest or chunk is missing, the API marks the document `failed` and does not answer from a partial index. If Qdrant is unavailable, indexing/query operations fail closed; no service-role key is used.
+
+#### Qdrant Cloud configuration
+
+Create a Qdrant Cloud cluster manually, then copy its HTTPS endpoint and **Database API key** into `backend/.env` as `QDRANT_URL` and `QDRANT_API_KEY`. Keep both values backend-only: never add a `VITE_` prefix or place them in frontend environment files. The app uses the configured `QDRANT_COLLECTION` as a base name and creates a collection name scoped to the embedding model/dimension in the configured cluster. If `QDRANT_URL` is empty, local development uses embedded Qdrant under `backend/data/qdrant`; that local data directory is not durable on Render Free. Automated tests use local Qdrant and do not require cloud credentials.
+
+`MAX_UPLOAD_MB` sets the per-file upload ceiling (1–50 MB; default 50 MB, also the Storage bucket limit). Production must keep `ENABLE_TENANT_RAG=false`; authenticated document routes then stay fail-closed with HTTP 503. The sample `.env.example` also defaults this flag to false. Do not add a Supabase secret or `service_role` key to either environment file.
 
 ### 1. Backend
 
@@ -116,6 +122,7 @@ Set `OFFLINE=true` in `backend/.env` to use hashing embeddings and extractive an
 |---|---|---|
 | GET | `/api/health` | status, model, reranker |
 | POST | `/api/documents` | authenticated PDF upload, extraction, and indexing status |
+| POST | `/api/documents/{doc_id}/reindex` | retry/reconcile an owned document's Qdrant index |
 | GET | `/api/documents` | list the authenticated user's metadata and status |
 | GET | `/api/documents/{doc_id}/download` | download only an owned private PDF |
 | DELETE | `/api/documents/{doc_id}` | delete owned metadata and PDF with compensation on partial failure |
@@ -171,5 +178,5 @@ pytest -q
 
 - Scanned (image-only) PDFs are rejected; OCR is not included.
 - The faithfulness score and offline answer filter are conservative lexical heuristics. They reduce obvious mismatches, including generic unit/number overlaps, but do not prove entailment or guarantee factual faithfulness; they can reject valid paraphrases and may miss subtle contradictions. Review evidence passages and citations for consequential use.
-- Standalone local evaluation can persist embedded Qdrant data under `backend/data/qdrant`; authenticated API requests always use ephemeral in-memory Qdrant/BM25 indexes and do not rely on that directory.
-- If you change `EMBED_DIM` or the embedding model, delete `backend/data/` and re-upload your documents.
+- Standalone local evaluation and local authenticated development can persist embedded Qdrant data under `backend/data/qdrant`; use Qdrant Cloud for durable remote storage. Per-question BM25 is rebuilt from Qdrant's stored lexical payloads; document PDF extraction and document embeddings happen at upload/re-index time.
+- If you change `EMBED_DIM` or the embedding model, re-index each owned PDF into its new model/dimension collection. The previous Qdrant collection remains untouched until you remove it manually after verification.

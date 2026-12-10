@@ -12,6 +12,7 @@ from app.auth import AuthenticatedUser, require_user_scoped_storage
 from app.config import Settings, get_settings
 from app.models import AskRequest, AskResponse, DocumentInfo
 from app.pipeline import RAGPipeline
+from app.retrieval.vector_store import VectorStore, VectorStoreError
 from app.storage import (
     DocumentNotFound,
     DocumentRecord,
@@ -27,7 +28,20 @@ logging.basicConfig(level=logging.INFO)
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     app.state.settings = get_settings()
-    yield
+    app.state.vector_store = None
+    if app.state.settings.enable_tenant_rag:
+        try:
+            app.state.vector_store = _make_vector_store(app.state.settings)
+        except VectorStoreError:
+            # Keep health and auth endpoints alive; protected RAG routes fail closed.
+            logging.getLogger(__name__).warning("Qdrant is unavailable during startup")
+    try:
+        yield
+    finally:
+        vector_store = getattr(app.state, "vector_store", None)
+        if vector_store is not None:
+            vector_store.close()
+        app.state.vector_store = None
 
 
 app = FastAPI(title="EvidenceRAG", version="1.0.0", lifespan=lifespan)
@@ -59,10 +73,38 @@ def _document_info(record: DocumentRecord) -> DocumentInfo:
     )
 
 
-def _new_pipeline(settings: Settings) -> RAGPipeline:
-    # Never share a Qdrant collection, BM25 corpus, generator context, or cache
-    # between users/requests. Supabase PDFs are the durable source of truth.
-    return RAGPipeline(settings, persist=False)
+def _make_vector_store(settings: Settings) -> VectorStore:
+    if settings.offline:
+        dim, model_version = 384, "hashing-bow-v1"
+    else:
+        dim, model_version = settings.embed_dim, settings.gemini_embed_model
+    return VectorStore(
+        settings.qdrant_path if not settings.qdrant_url else None,
+        settings.qdrant_collection,
+        dim,
+        url=settings.qdrant_url,
+        api_key=settings.qdrant_api_key,
+        timeout=settings.qdrant_timeout_seconds,
+        model_version=model_version,
+    )
+
+
+def _vector_store(settings: Settings | None = None) -> VectorStore:
+    settings = settings or _settings()
+    store = getattr(app.state, "vector_store", None)
+    if store is None:
+        if not settings.enable_tenant_rag:
+            raise HTTPException(503, "Private document indexing is disabled")
+        store = _make_vector_store(settings)
+        app.state.vector_store = store
+    return store
+
+
+def _new_pipeline(settings: Settings, vectors: VectorStore | None = None) -> RAGPipeline:
+    # The shared adapter stores all users' points; every operation applies the
+    # verified owner filter and each request rebuilds its BM25 view from that
+    # owner's persisted chunk text/tokens.
+    return RAGPipeline(settings, persist=False, vectors=vectors)
 
 
 async def _index_records(
@@ -71,21 +113,29 @@ async def _index_records(
     records: list[DocumentRecord],
     settings: Settings,
 ) -> RAGPipeline:
-    pipeline = _new_pipeline(settings)
+    vectors = _vector_store(settings)
+    pipeline = _new_pipeline(settings, vectors)
     try:
         for record in records:
             if record.owner_id != user.id:
                 raise DocumentStorageError("Supabase returned a document outside the verified owner scope")
             if record.processing_status != "ready":
                 continue
-            data = await store.download_pdf(user, record.id)
-            try:
-                await run_in_threadpool(
-                    pipeline.ingest_pdf_bytes, data, record.filename, record.id, user.id
-                )
-            except ValueError:
+            if not vectors.document_index_complete(user.id, record.id):
                 await store.update_status(user, record.id, "failed")
-                raise
+                raise HTTPException(
+                    409,
+                    "A ready document is missing or has an incomplete Qdrant index; use the reindex endpoint to repair it",
+                )
+        stored_chunks = vectors.load_chunks(user.id, [record.id for record in records if record.processing_status == "ready"])
+        ready_ids = {record.id for record in records if record.processing_status == "ready"}
+        indexed_ids = {item.chunk.doc_id for item in stored_chunks if item.chunk.owner_id == user.id}
+        if indexed_ids != ready_ids:
+            for record in records:
+                if record.id in ready_ids and record.id not in indexed_ids:
+                    await store.update_status(user, record.id, "failed")
+            raise HTTPException(409, "A ready document is missing indexed chunks; use the reindex endpoint to repair it")
+        pipeline.load_indexed_chunks(stored_chunks, user.id, list(ready_ids))
         return pipeline
     except Exception:
         pipeline.close()
@@ -143,7 +193,7 @@ async def upload(
             if len(pdf_bytes) > store.maximum_bytes:
                 raise UploadTooLarge("PDF exceeds the configured upload limit")
 
-            pipeline = _new_pipeline(_settings())
+            pipeline = _new_pipeline(_settings(), _vector_store(_settings()))
             try:
                 info = await run_in_threadpool(
                     pipeline.ingest_pdf_bytes, pdf_bytes, record.filename, record.id, user.id
@@ -159,10 +209,55 @@ async def upload(
         except HTTPException:
             await _mark_failed(store, user, record.id)
             raise
+        except VectorStoreError:
+            await _mark_failed(store, user, record.id)
+            raise HTTPException(503, "Qdrant indexing failed; the document is marked failed and can be retried") from None
         except Exception:
             await _mark_failed(store, user, record.id)
             raise HTTPException(502, "PDF indexing failed; the document is marked failed") from None
     return out
+
+
+@app.post("/api/documents/{doc_id}/reindex", response_model=DocumentInfo)
+async def reindex_document(
+    doc_id: str,
+    user: AuthenticatedUser = Depends(require_user_scoped_storage),
+):
+    """Retry or reconcile one document using only its verified owner's PDF."""
+    store = _store()
+    try:
+        record = await store.get_document(user, doc_id)
+        if record.owner_id != user.id:
+            raise DocumentNotFound("Document not found")
+        await store.update_status(user, record.id, "processing")
+        pdf_bytes = await store.download_pdf(user, record.id)
+        pipeline = _new_pipeline(_settings(), _vector_store())
+        try:
+            info = await run_in_threadpool(
+                pipeline.ingest_pdf_bytes, pdf_bytes, record.filename, record.id, user.id
+            )
+        finally:
+            pipeline.close()
+        if not _vector_store().document_index_complete(user.id, record.id, expected_count=info.chunks):
+            raise VectorStoreError("Qdrant did not confirm the rebuilt index")
+        await store.update_status(user, record.id, "ready")
+        info.status = "ready"
+        return info
+    except DocumentNotFound as exc:
+        raise _storage_error(exc) from None
+    except ValueError:
+        await _mark_failed(store, user, doc_id)
+        raise HTTPException(422, "The PDF could not be parsed and is marked failed") from None
+    except VectorStoreError:
+        await _mark_failed(store, user, doc_id)
+        raise HTTPException(503, "Qdrant indexing failed; the document is marked failed and can be retried") from None
+    except DocumentStorageError as exc:
+        # If the record remains accessible, do not leave it marked ready after a failed retry.
+        try:
+            await store.update_status(user, doc_id, "failed")
+        except DocumentStorageError:
+            pass
+        raise _storage_error(exc) from None
 
 
 @app.get("/api/documents", response_model=list[DocumentInfo])
@@ -190,8 +285,32 @@ async def download_document(doc_id: str, user: AuthenticatedUser = Depends(requi
 
 @app.delete("/api/documents/{doc_id}")
 async def delete_document(doc_id: str, user: AuthenticatedUser = Depends(require_user_scoped_storage)):
+    store = _store()
     try:
-        await _store().delete_document(user, doc_id)
+        record = await store.get_document(user, doc_id)
+        vectors = _vector_store()
+        try:
+            vectors.delete_doc(record.id, owner_id=user.id)
+        except VectorStoreError:
+            try:
+                await store.update_status(user, record.id, "failed")
+            except DocumentStorageError:
+                pass
+            raise HTTPException(503, "The private index could not be safely removed; the document is marked for reconciliation") from None
+        try:
+            await store.delete_document(user, record.id)
+        except DocumentStorageError:
+            # The PDF/metadata adapter may restore a failed partial deletion.
+            # The Qdrant points are already gone, so it must not remain ready.
+            try:
+                await store.update_status(user, record.id, "failed")
+            except DocumentStorageError:
+                pass
+            raise
+    except HTTPException:
+        raise
+    except VectorStoreError:
+        raise HTTPException(503, "The private Qdrant index is unavailable") from None
     except DocumentStorageError as exc:
         raise _storage_error(exc) from None
     return {"deleted": doc_id}
@@ -220,6 +339,8 @@ async def ask(req: AskRequest, user: AuthenticatedUser = Depends(require_user_sc
             pipeline = await _index_records(user, store, selected, _settings())
         except ValueError:
             raise HTTPException(422, "A selected PDF could not be parsed and is marked failed") from None
+        except VectorStoreError:
+            raise HTTPException(503, "The private Qdrant index is unavailable") from None
         try:
             if not pipeline.documents():
                 raise HTTPException(422, "No extractable text was found in the selected PDFs")
@@ -230,6 +351,8 @@ async def ask(req: AskRequest, user: AuthenticatedUser = Depends(require_user_sc
             pipeline.close()
     except HTTPException:
         raise
+    except VectorStoreError:
+        raise HTTPException(503, "The private Qdrant index is unavailable") from None
     except DocumentStorageError as exc:
         raise _storage_error(exc) from None
     except RuntimeError:

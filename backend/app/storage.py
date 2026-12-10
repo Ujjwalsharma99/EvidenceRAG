@@ -2,8 +2,7 @@
 
 This adapter only uses the verified user's access token and Supabase's
 publishable key. Row Level Security remains the database/storage authority.
-It is deliberately not wired into API document routes until Stage 3B Part 2
-isolates the complete retrieval pipeline.
+The Qdrant index is managed separately from the private PDF and metadata.
 """
 from __future__ import annotations
 

@@ -29,6 +29,7 @@ class FakeSupabase:
         self.documents: dict[str, dict] = {}
         self.objects: dict[str, bytes] = {}
         self.fail_next_metadata_delete = False
+        self.pdf_download_calls = 0
 
     @staticmethod
     def _row(owner_id: str, document_id: str, data: dict) -> dict:
@@ -120,6 +121,7 @@ class FakeSupabase:
             if request.method == "GET":
                 if owner != caller or key not in self.objects:
                     return httpx.Response(404)
+                self.pdf_download_calls += 1
                 return httpx.Response(200, content=self.objects[key], headers={"content-type": "application/pdf"})
         return httpx.Response(404, json={"message": "not found"})
 
@@ -179,6 +181,31 @@ def test_two_users_upload_retrieve_download_delete_reupload_and_concurrent_reque
             assert [d["doc_id"] for d in list_a.json()] == [doc_a["doc_id"]]
             assert [d["doc_id"] for d in list_b.json()] == [doc_b["doc_id"]]
 
+            # Corrupt one owner-scoped chunk; a partial index cannot remain ready.
+            vectors = main.app.state.vector_store
+            from app.retrieval.vector_store import _point_id
+            indexed_a = vectors.load_chunks(USER_A, [doc_a["doc_id"]])
+            vectors.client.delete(
+                vectors.collection,
+                points_selector=[_point_id(indexed_a[0].chunk.chunk_id)],
+                wait=True,
+            )
+            missing = client.post(
+                "/api/ask", headers=_client_headers("token-a"),
+                json={"question": "What did cool roofs reduce?"},
+            )
+            assert missing.status_code == 409
+            assert fake.documents[doc_a["doc_id"]]["processing_status"] == "failed"
+            assert client.post(
+                f"/api/documents/{doc_a['doc_id']}/reindex", headers=_client_headers("token-b")
+            ).status_code == 404
+            repaired = client.post(
+                f"/api/documents/{doc_a['doc_id']}/reindex", headers=_client_headers("token-a")
+            )
+            assert repaired.status_code == 200 and repaired.json()["status"] == "ready"
+            assert vectors.document_index_complete(USER_A, doc_a["doc_id"], expected_count=repaired.json()["chunks"])
+            downloads_before_questions = fake.pdf_download_calls
+
             result_a = client.post(
                 "/api/ask", headers=_client_headers("token-a"),
                 json={"question": "What did cool roofs reduce?"},
@@ -188,6 +215,8 @@ def test_two_users_upload_retrieve_download_delete_reupload_and_concurrent_reque
                 json={"question": "What share of lithium did hydrometallurgy recover?"},
             )
             assert result_a.status_code == result_b.status_code == 200
+            # Asking reuses the text/vector payload created during upload.
+            assert fake.pdf_download_calls == downloads_before_questions
             for response, expected_doc in ((result_a, doc_a), (result_b, doc_b)):
                 body = response.json()
                 assert body["sources"]
@@ -220,6 +249,7 @@ def test_two_users_upload_retrieve_download_delete_reupload_and_concurrent_reque
 
             assert client.delete(f"/api/documents/{doc_a['doc_id']}", headers=_client_headers("token-a")).status_code == 200
             assert client.get("/api/documents", headers=_client_headers("token-a")).json() == []
+            assert not vectors.document_index_complete(USER_A, doc_a["doc_id"])
             reupload = client.post(
                 "/api/documents", headers=_client_headers("token-a"),
                 files=[("files", ("urban_heat_study.pdf", pdf_a, "application/pdf"))],
@@ -234,10 +264,24 @@ def test_two_users_upload_retrieve_download_delete_reupload_and_concurrent_reque
             )
             assert partial.status_code == 502
             still_listed = client.get("/api/documents", headers=_client_headers("token-a")).json()
-            assert len(still_listed) == 1 and still_listed[0]["status"] == "ready"
+            assert len(still_listed) == 1 and still_listed[0]["status"] == "failed"
+            assert not vectors.document_index_complete(USER_A, reupload.json()[0]["doc_id"])
             assert client.get(
                 f"/api/documents/{reupload.json()[0]['doc_id']}/download", headers=_client_headers("token-a")
             ).content == pdf_a
+            retried = client.post(
+                f"/api/documents/{reupload.json()[0]['doc_id']}/reindex", headers=_client_headers("token-a")
+            )
+            assert retried.status_code == 200 and retried.json()["status"] == "ready"
+        downloads_before_restart_query = fake.pdf_download_calls
+        with TestClient(main.app) as restarted_client:
+            recovered = restarted_client.post(
+                "/api/ask", headers=_client_headers("token-b"),
+                json={"question": "What share of lithium did hydrometallurgy recover?"},
+            )
+            assert recovered.status_code == 200
+            assert recovered.json()["citations"]
+            assert fake.pdf_download_calls == downloads_before_restart_query
     finally:
         main.app.dependency_overrides.clear()
         import asyncio
@@ -281,6 +325,56 @@ def test_processing_failure_is_recorded_and_unauthorized_calls_stay_denied(tmp_p
             rows = client.get("/api/documents", headers=_client_headers("token-a")).json()
             assert len(rows) == 1 and rows[0]["status"] == "failed"
             assert len(fake.objects) == 1
+    finally:
+        main.app.dependency_overrides.clear()
+        import asyncio
+        asyncio.run(remote.aclose())
+
+
+def test_qdrant_unavailable_fails_ask_closed_but_keeps_health_available(tmp_path, monkeypatch):
+    import app.main as main
+    from app import auth
+    from app.retrieval.vector_store import VectorStoreError
+    from app.storage import SupabaseDocumentStore
+
+    fake = FakeSupabase()
+    remote = httpx.AsyncClient(transport=httpx.MockTransport(fake.handle))
+    settings = Settings(
+        offline=True, data_dir=tmp_path,
+        supabase_url="https://example-project.supabase.co",
+        supabase_publishable_key="sb_publishable_test-placeholder",
+        enable_tenant_rag=True,
+    )
+    monkeypatch.setattr(main, "get_settings", lambda: settings)
+    monkeypatch.setattr(main, "_store", lambda: SupabaseDocumentStore(settings, client=remote))
+
+    def resolve_user(request: Request):
+        token = request.headers.get("authorization", "").removeprefix("Bearer ")
+        if token not in TOKENS:
+            raise HTTPException(401, "Unauthenticated")
+        return AuthenticatedUser(id=TOKENS[token], access_token=token)
+
+    main.app.dependency_overrides[auth.get_current_user] = resolve_user
+    main.app.dependency_overrides[auth.get_settings] = lambda: settings
+    pdf = (SAMPLES / "urban_heat_study.pdf").read_bytes()
+    try:
+        with TestClient(main.app) as client:
+            uploaded = client.post(
+                "/api/documents", headers=_client_headers("token-a"),
+                files=[("files", ("urban_heat_study.pdf", pdf, "application/pdf"))],
+            )
+            assert uploaded.status_code == 200
+
+            def unavailable(*_args, **_kwargs):
+                raise VectorStoreError("simulated Qdrant outage")
+
+            monkeypatch.setattr(main, "_vector_store", unavailable)
+            unavailable_query = client.post(
+                "/api/ask", headers=_client_headers("token-a"),
+                json={"question": "What did cool roofs reduce?"},
+            )
+            assert unavailable_query.status_code == 503
+            assert client.get("/api/health").status_code == 200
     finally:
         main.app.dependency_overrides.clear()
         import asyncio
