@@ -2,6 +2,7 @@
 from functools import lru_cache
 from pathlib import Path
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -36,6 +37,7 @@ class Settings(BaseSettings):
     # --- Supabase Auth ---
     supabase_url: str = ""
     supabase_publishable_key: str = ""
+    max_upload_mb: int = Field(default=50, ge=1, le=50)
 
     # --- Offline mode (tests / demo without API key) ---
     offline: bool = False          # hashing embedder + extractive answerer

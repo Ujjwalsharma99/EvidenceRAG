@@ -65,7 +65,17 @@ Copy `frontend/.env.example` to `frontend/.env` and set `VITE_SUPABASE_URL` and 
 
 Copy `backend/.env.example` to `backend/.env` and set `SUPABASE_URL` and `SUPABASE_PUBLISHABLE_KEY` to the same project values. The backend calls Supabase Auth's user endpoint to validate access tokens; it does not trust a user ID supplied by the browser. Keep any Gemini key in this backend-only file.
 
+`MAX_UPLOAD_MB` sets the per-file upload ceiling (1–50 MB; default 50 MB). The upload adapter requires a `.pdf` filename, `application/pdf` content type, and `%PDF-` signature, sanitizes the display filename, and streams in bounded chunks. Object names are generated from the verified user's UUID and a server-generated document UUID; a browser-provided owner ID or storage path is never used.
+
 The frontend sends the signed-in access token as a bearer token. `/api/health` is public. Document upload, listing, deletion, and question answering require authentication, but currently return HTTP 503 even for signed-in users. This is intentional: the shared local RAG index is disabled until Stage 3B adds per-user ownership and isolation. Do not enable shared document access for multiple users.
+
+### Stage 3B Part 1: private storage foundation
+
+The versioned migration at `supabase/migrations/20261210120000_private_documents.sql` creates `public.documents` with a foreign key to `auth.users`, owner-only CRUD policies, and a private `research-pdfs` bucket restricted to PDF objects under `{user_id}/{document_id}.pdf`. The Python `SupabaseDocumentStore` uses only the verified user's access token and the publishable key; it does not use a service-role key. Document routes are intentionally still disabled with HTTP 503. The adapter is not wired to the existing shared RAG pipeline; tenant-isolated indexing and retrieval are Stage 3B Part 2.
+
+The migration has **not** been applied to Supabase. After reviewing and approving the migration, apply it in the Supabase SQL Editor, or initialize/link the Supabase CLI and apply with `supabase db push`. Review any proposed changes before applying. The application and tests never apply migrations or create Supabase resources automatically.
+
+After the migration is applied, set `MAX_UPLOAD_MB` in `backend/.env` if a lower per-file limit is desired. The bucket's 50 MB limit is the hard ceiling. Do not add a Supabase secret or `service_role` key to either environment file. Stage 3B Part 2 must add per-owner BM25/vector indexes, owner filters on every retrieval and delete operation, and cross-user isolation tests before enabling the API routes.
 
 ### 1. Backend
 

@@ -1,5 +1,5 @@
 """Server-side Supabase access-token verification and user identity dependency."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from uuid import UUID
 
 import httpx
@@ -16,6 +16,9 @@ class AuthenticatedUser:
     """Identity returned by Supabase Auth after server-side token validation."""
 
     id: str
+    # Kept only for forwarding the verified user session to RLS-protected APIs.
+    # Excluding it from repr prevents accidental credential disclosure in logs.
+    access_token: str = field(default="", repr=False, compare=False)
 
 
 def _unauthorized() -> HTTPException:
@@ -78,7 +81,7 @@ async def verify_supabase_access_token(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Supabase authentication service returned an invalid user",
         ) from None
-    return AuthenticatedUser(id=user_id)
+    return AuthenticatedUser(id=user_id, access_token=token)
 
 
 async def get_current_user(
