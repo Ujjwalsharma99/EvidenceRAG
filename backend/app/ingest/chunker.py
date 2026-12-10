@@ -64,7 +64,8 @@ def make_doc_id(file_bytes: bytes) -> str:
 
 
 def chunk_document(
-    pages: list[tuple[int, str]], doc_id: str, doc_name: str, size: int, overlap: int
+    pages: list[tuple[int, str]], doc_id: str, doc_name: str, size: int, overlap: int,
+    owner_id: str = "local",
 ) -> list[Chunk]:
     out: list[Chunk] = []
     idx = 0
@@ -72,8 +73,9 @@ def chunk_document(
         for piece in chunk_page(text, size, overlap):
             out.append(
                 Chunk(
-                    chunk_id=f"{doc_id}:{idx}",
+                    chunk_id=f"{owner_id}:{doc_id}:{idx}",
                     doc_id=doc_id,
+                    owner_id=owner_id,
                     doc_name=doc_name,
                     page=page_no,
                     chunk_index=idx,

@@ -96,9 +96,12 @@ async def get_current_user(
 
 async def require_user_scoped_storage(
     _user: AuthenticatedUser = Depends(get_current_user),
-) -> None:
-    """Fail closed until Stage 3B adds owner-scoped document storage/retrieval."""
-    raise HTTPException(
-        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-        detail="Document access is disabled until owner-scoped storage is available",
-    )
+    settings: Settings = Depends(get_settings),
+) -> AuthenticatedUser:
+    """Keep document routes fail-closed until tenant isolation is verified and enabled."""
+    if not settings.enable_tenant_rag:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Owner-scoped document access is not enabled",
+        )
+    return _user

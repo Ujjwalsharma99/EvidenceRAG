@@ -35,7 +35,9 @@ def _snippet(text: str, claim: str, width: int = 220) -> str:
     return best if len(best) <= width else best[: width - 1] + "…"
 
 
-def validate_citations(answer: str, sources: list[RetrievedChunk]) -> dict:
+def validate_citations(answer: str, sources: list[RetrievedChunk], owner_id: str = "local") -> dict:
+    if any(source.owner_id != owner_id for source in sources):
+        raise ValueError("Citation sources contain a document outside the verified owner scope")
     if answer.strip() == NO_ANSWER:
         return {"citations": [], "invalid_markers": [], "uncited_sentences": 0, "faithfulness": 1.0}
 

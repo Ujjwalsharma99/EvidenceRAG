@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field
 class Chunk(BaseModel):
     chunk_id: str
     doc_id: str
+    owner_id: str = "local"
     doc_name: str
     page: int
     chunk_index: int
@@ -23,8 +24,9 @@ class RetrievedChunk(Chunk):
 class DocumentInfo(BaseModel):
     doc_id: str
     doc_name: str
-    pages: int
-    chunks: int
+    pages: Optional[int] = None
+    chunks: Optional[int] = None
+    status: str = "ready"
 
 
 class AskRequest(BaseModel):

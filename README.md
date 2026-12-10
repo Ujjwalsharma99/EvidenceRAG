@@ -67,15 +67,19 @@ Copy `backend/.env.example` to `backend/.env` and set `SUPABASE_URL` and `SUPABA
 
 `MAX_UPLOAD_MB` sets the per-file upload ceiling (1–50 MB; default 50 MB). The upload adapter requires a `.pdf` filename, `application/pdf` content type, and `%PDF-` signature, sanitizes the display filename, and streams in bounded chunks. Object names are generated from the verified user's UUID and a server-generated document UUID; a browser-provided owner ID or storage path is never used.
 
-The frontend sends the signed-in access token as a bearer token. `/api/health` is public. Document upload, listing, deletion, and question answering require authentication, but currently return HTTP 503 even for signed-in users. This is intentional: the shared local RAG index is disabled until Stage 3B adds per-user ownership and isolation. Do not enable shared document access for multiple users.
+The frontend sends the signed-in access token as a bearer token. `/api/health` is public. Document upload, listing, download, deletion, and question answering require a Supabase-verified bearer token. The server derives owner IDs only from that verified identity; it does not accept owner IDs from the browser.
 
 ### Stage 3B Part 1: private storage foundation
 
-The versioned migration at `supabase/migrations/20261210120000_private_documents.sql` creates `public.documents` with a foreign key to `auth.users`, owner-only CRUD policies, and a private `research-pdfs` bucket restricted to PDF objects under `{user_id}/{document_id}.pdf`. The Python `SupabaseDocumentStore` uses only the verified user's access token and the publishable key; it does not use a service-role key. Document routes are intentionally still disabled with HTTP 503. The adapter is not wired to the existing shared RAG pipeline; tenant-isolated indexing and retrieval are Stage 3B Part 2.
+The versioned migration at `supabase/migrations/20261210120000_private_documents.sql` creates `public.documents` with a foreign key to `auth.users`, owner-only CRUD policies, and a private `research-pdfs` bucket restricted to PDF objects under `{user_id}/{document_id}.pdf`. It has been applied to the EvidenceRAG Supabase project. The Python `SupabaseDocumentStore` uses only the verified user's access token and the publishable key; it does not use a service-role key.
 
-The migration has **not** been applied to Supabase. After reviewing and approving the migration, apply it in the Supabase SQL Editor, or initialize/link the Supabase CLI and apply with `supabase db push`. Review any proposed changes before applying. The application and tests never apply migrations or create Supabase resources automatically.
+### Stage 3B Part 2A: tenant-isolated RAG
 
-After the migration is applied, set `MAX_UPLOAD_MB` in `backend/.env` if a lower per-file limit is desired. The bucket's 50 MB limit is the hard ceiling. Do not add a Supabase secret or `service_role` key to either environment file. Stage 3B Part 2 must add per-owner BM25/vector indexes, owner filters on every retrieval and delete operation, and cross-user isolation tests before enabling the API routes.
+Uploads are validated and streamed to private Supabase Storage. The server records the verified owner, sets processing status, extracts and chunks PDF text, then marks indexing ready or failed. The application creates a fresh in-memory Qdrant/BM25 pipeline for each request, populated only with that authenticated user's ready PDFs. Owner filters are also enforced inside BM25, Qdrant, fusion, reranking, answer context, and citation validation. User-selected document IDs are resolved against that user's RLS-protected records.
+
+**Persistence limit:** Supabase Storage and document metadata are durable, but the API's Qdrant vectors and BM25 index are request-local and are discarded after each request. Every question downloads and re-embeds the user's PDFs. This is an isolation-first integration path, not a scalable or production-durable index. Do not rely on local Qdrant files for Render Free. Before production, use a managed/durable Qdrant deployment, add an `owner_id` payload index and mandatory owner filter to every vector operation, and move indexing to a bounded background job with retries and persisted processing state. Add per-user corpus quotas and rate limits before allowing broad public signups; `MAX_UPLOAD_MB` is only a per-file cap.
+
+`MAX_UPLOAD_MB` sets the per-file upload ceiling (1–50 MB; default 50 MB, also the Storage bucket limit). `ENABLE_TENANT_RAG=false` keeps authenticated document routes fail-closed with HTTP 503; set it to `true` only after the schema and owner-isolation tests are verified. Do not add a Supabase secret or `service_role` key to either environment file.
 
 ### 1. Backend
 
@@ -100,21 +104,22 @@ npm install
 npm run dev
 ```
 
-Open http://localhost:5173 and register or sign in. Document features remain disabled until owner-scoped storage is implemented.
+Open http://localhost:5173 and register or sign in. The dashboard lists only your documents, supports PDF upload/removal, and displays cited answers from your own ready documents.
 
 ### Try it without an API key
 
-Set `OFFLINE=true` in `backend/.env` to run the backend pipeline and tests without Gemini (hashing embeddings and extractive answers). The authenticated UI still keeps document operations disabled until Stage 3B adds owner-scoped storage.
+Set `OFFLINE=true` in `backend/.env` to use hashing embeddings and extractive answers without Gemini API calls. Offline mode still uses the configured Supabase Auth and private Storage for authenticated document operations.
 
 ## API
 
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/api/health` | status, model, reranker |
-| POST | `/api/documents` | authenticated; disabled with HTTP 503 until owner-scoped storage is available |
-| GET | `/api/documents` | authenticated; disabled with HTTP 503 until owner-scoped storage is available |
-| DELETE | `/api/documents/{doc_id}` | authenticated; disabled with HTTP 503 until owner-scoped storage is available |
-| POST | `/api/ask` | authenticated; disabled with HTTP 503 until owner-scoped retrieval is available |
+| POST | `/api/documents` | authenticated PDF upload, extraction, and indexing status |
+| GET | `/api/documents` | list the authenticated user's metadata and status |
+| GET | `/api/documents/{doc_id}/download` | download only an owned private PDF |
+| DELETE | `/api/documents/{doc_id}` | delete owned metadata and PDF with compensation on partial failure |
+| POST | `/api/ask` | retrieve and answer from only the authenticated user's ready documents |
 
 The `/api/ask` response includes `answer`, `citations` (document, page, snippet, support score), `sources` (with BM25, dense, RRF and rerank scores), `invalid_markers`, `uncited_sentences`, `faithfulness`, and `latency_ms`.
 
@@ -166,5 +171,5 @@ pytest -q
 
 - Scanned (image-only) PDFs are rejected; OCR is not included.
 - The faithfulness score is a lexical-overlap check: fast and transparent, but it cannot detect paraphrased contradictions. An LLM-as-judge check is a natural next step.
-- Qdrant runs in embedded local mode (data in `backend/data/qdrant`). To use a Qdrant server, change `QdrantClient(path=...)` in `vector_store.py` to `QdrantClient(url=...)`.
+- Standalone local evaluation can persist embedded Qdrant data under `backend/data/qdrant`; authenticated API requests always use ephemeral in-memory Qdrant/BM25 indexes and do not rely on that directory.
 - If you change `EMBED_DIM` or the embedding model, delete `backend/data/` and re-upload your documents.

@@ -28,21 +28,29 @@ class BM25Index:
         self._bm25 = BM25Okapi(corpus) if corpus else None
 
     def search(
-        self, query: str, top_k: int, doc_ids: list[str] | None = None
+        self, query: str, top_k: int, owner_id: str = "local", doc_ids: list[str] | None = None
     ) -> list[tuple[Chunk, float]]:
-        if not self._bm25:
+        # Build query scores from this owner's corpus only. Filtering a global
+        # BM25 score list after ranking would still leak cross-tenant IDF stats.
+        allowed = [
+            c for c in self._chunks
+            if c.owner_id == owner_id and (not doc_ids or c.doc_id in doc_ids)
+        ]
+        if not allowed:
             return []
         q = tokenize(query)
         if not q:
             return []
-        scores = self._bm25.get_scores(q)
+        tenant_bm25 = BM25Okapi([tokenize(c.text) for c in allowed])
+        scores = tenant_bm25.get_scores(q)
         ranked = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)
         out = []
         for i in ranked:
-            if scores[i] <= 0:
-                break
-            c = self._chunks[i]
-            if doc_ids and c.doc_id not in doc_ids:
+            c = allowed[i]
+            # With a one-user/small corpus BM25's IDF can be negative even for
+            # a matching term. Keep lexical matches, but exclude zero-overlap
+            # candidates instead of treating every negative score as a miss.
+            if not set(q).intersection(tokenize(c.text)):
                 continue
             out.append((c, float(scores[i])))
             if len(out) >= top_k:

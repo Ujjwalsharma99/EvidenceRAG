@@ -80,6 +80,50 @@ def test_doc_filter_and_delete(pipe):
     assert len(pipe.documents()) == 2
 
 
+def test_all_retrieval_and_answer_stages_require_the_requested_owner(tmp_path):
+    from app.generation.llm import build_context
+
+    owner_a = "123e4567-e89b-12d3-a456-426614174000"
+    owner_b = "223e4567-e89b-12d3-a456-426614174001"
+
+    class RecordingReranker:
+        name = "test-recorder"
+
+        def __init__(self):
+            self.passages = []
+
+        def score(self, query, passages):
+            self.passages.extend(passages)
+            return [1.0] * len(passages)
+
+    reranker = RecordingReranker()
+    p = RAGPipeline(Settings(offline=True, data_dir=tmp_path), reranker=reranker, persist=False)
+    try:
+        p.ingest_pages([(1, "Solar batteries store renewable energy for night-time power.")], "doc-a", "solar.pdf", owner_a)
+        p.ingest_pages([(1, "Blue whales migrate across the southern ocean every winter.")], "doc-b", "whales.pdf", owner_b)
+
+        for mode in ("bm25", "dense", "hybrid", "hybrid_rerank"):
+            results = p.retriever.retrieve(
+                "solar batteries renewable energy", mode=mode, owner_id=owner_a, top_k=10
+            )
+            assert results and {chunk.owner_id for chunk in results} == {owner_a}
+            assert {chunk.doc_name for chunk in results} == {"solar.pdf"}
+
+        assert all("whales" not in passage for passage in reranker.passages)
+        answer = p.ask("What do solar batteries store?", owner_id=owner_a)
+        assert answer.sources and {source.owner_id for source in answer.sources} == {owner_a}
+        assert answer.citations and {citation.doc_name for citation in answer.citations} == {"solar.pdf"}
+
+        foreign = p.retriever.retrieve("whales migrate", owner_id=owner_b)[0]
+        import pytest
+        with pytest.raises(ValueError, match="outside the verified owner scope"):
+            build_context([foreign], owner_a)
+        with pytest.raises(ValueError, match="outside the verified owner scope"):
+            validate_citations("Whales migrate across oceans [1].", [foreign], owner_a)
+    finally:
+        p.close()
+
+
 def test_persistence(tmp_path):
     s = Settings(offline=True, data_dir=tmp_path)
     p = RAGPipeline(s)
@@ -110,11 +154,15 @@ def test_api(tmp_path, monkeypatch):
             client.post("/api/documents", files=[("files", (pdf.name, pdf.read_bytes(), "application/pdf"))]),
             client.post("/api/ask", json={"question": "anything here?"}),
             client.delete("/api/documents/known-id"),
+            client.get("/api/documents/known-id/download"),
         ]
-        assert [response.status_code for response in protected_calls] == [401, 401, 401, 401]
+        assert [response.status_code for response in protected_calls] == [401, 401, 401, 401, 401]
 
         main.app.dependency_overrides[auth.get_current_user] = lambda: AuthenticatedUser(
             id="123e4567-e89b-12d3-a456-426614174000"
+        )
+        main.app.dependency_overrides[auth.get_settings] = lambda: Settings(
+            offline=True, data_dir=tmp_path, enable_tenant_rag=False
         )
         try:
             authenticated_calls = [
@@ -122,7 +170,8 @@ def test_api(tmp_path, monkeypatch):
                 client.post("/api/documents", files=[("files", (pdf.name, pdf.read_bytes(), "application/pdf"))]),
                 client.post("/api/ask", json={"question": "anything here?"}),
                 client.delete("/api/documents/known-id"),
+                client.get("/api/documents/known-id/download"),
             ]
-            assert [response.status_code for response in authenticated_calls] == [503, 503, 503, 503]
+            assert [response.status_code for response in authenticated_calls] == [503, 503, 503, 503, 503]
         finally:
             main.app.dependency_overrides.clear()

@@ -99,10 +99,21 @@ class RAGPipeline:
         pages = parse_pdf(path)
         if not pages:
             raise ValueError("No extractable text found. The PDF may be scanned images (OCR not supported).")
-        return self.ingest_pages(pages, doc_id, filename)
+        return self.ingest_pages(pages, doc_id, filename, owner_id="local")
 
-    def ingest_pages(self, pages: list[tuple[int, str]], doc_id: str, doc_name: str) -> DocumentInfo:
-        chunks = chunk_document(pages, doc_id, doc_name, self.s.chunk_size, self.s.chunk_overlap)
+    def ingest_pdf_bytes(
+        self, file_bytes: bytes, filename: str, doc_id: str, owner_id: str
+    ) -> DocumentInfo:
+        """Index a PDF in this pipeline instance under an explicit verified owner."""
+        pages = parse_pdf(file_bytes)
+        if not pages:
+            raise ValueError("No extractable text found. The PDF may be scanned images (OCR not supported).")
+        return self.ingest_pages(pages, doc_id, filename, owner_id=owner_id)
+
+    def ingest_pages(
+        self, pages: list[tuple[int, str]], doc_id: str, doc_name: str, owner_id: str = "local"
+    ) -> DocumentInfo:
+        chunks = chunk_document(pages, doc_id, doc_name, self.s.chunk_size, self.s.chunk_overlap, owner_id)
         vectors = self.embedder.embed_documents([f"{doc_name}\n{c.text}" for c in chunks])
         with self._lock:
             self.vectors.upsert(chunks, vectors)
@@ -114,7 +125,7 @@ class RAGPipeline:
         with self._lock:
             if not self.store.remove(doc_id):
                 return False
-            self.vectors.delete_doc(doc_id)
+            self.vectors.delete_doc(doc_id, owner_id="local")
             self.bm25.build(list(self.store.chunks.values()))
         (self.s.uploads_path / f"{doc_id}.pdf").unlink(missing_ok=True)
         return True
@@ -123,11 +134,16 @@ class RAGPipeline:
         return self.store.documents()
 
     # ---------- question answering ----------
-    def ask(self, question: str, top_k: int | None = None, doc_ids: list[str] | None = None) -> AskResponse:
+    def ask(
+        self, question: str, top_k: int | None = None, doc_ids: list[str] | None = None,
+        owner_id: str = "local",
+    ) -> AskResponse:
         t0 = time.perf_counter()
-        sources = self.retriever.retrieve(question, top_k=top_k, doc_ids=doc_ids)
-        answer = self.generator.generate(question, sources)
-        check = validate_citations(answer, sources)
+        sources = self.retriever.retrieve(question, top_k=top_k, doc_ids=doc_ids, owner_id=owner_id)
+        if any(source.owner_id != owner_id for source in sources):
+            raise RuntimeError("Retrieval returned a document outside the verified owner scope")
+        answer = self.generator.generate(question, sources, owner_id)
+        check = validate_citations(answer, sources, owner_id)
         return AskResponse(
             question=question,
             answer=answer,

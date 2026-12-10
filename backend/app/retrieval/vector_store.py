@@ -37,6 +37,7 @@ class VectorStore:
         )
         if self.server_mode:  # payload indexes only matter on a Qdrant server
             self.client.create_payload_index(self.collection, "doc_id", qm.PayloadSchemaType.KEYWORD)
+            self.client.create_payload_index(self.collection, "owner_id", qm.PayloadSchemaType.KEYWORD)
 
     def upsert(self, chunks: list[Chunk], vectors: list[list[float]]) -> None:
         points = [
@@ -47,21 +48,28 @@ class VectorStore:
             self.client.upsert(self.collection, points=points[i : i + 256])
 
     def search(
-        self, vector: list[float], top_k: int, doc_ids: list[str] | None = None
+        self, vector: list[float], top_k: int, owner_id: str = "local", doc_ids: list[str] | None = None
     ) -> list[tuple[Chunk, float]]:
-        flt = None
+        must = [qm.FieldCondition(key="owner_id", match=qm.MatchValue(value=owner_id))]
         if doc_ids:
-            flt = qm.Filter(must=[qm.FieldCondition(key="doc_id", match=qm.MatchAny(any=doc_ids))])
+            must.append(qm.FieldCondition(key="doc_id", match=qm.MatchAny(any=doc_ids)))
         res = self.client.query_points(
-            self.collection, query=vector, limit=top_k, query_filter=flt, with_payload=True
+            self.collection, query=vector, limit=top_k, query_filter=qm.Filter(must=must), with_payload=True
         )
-        return [(Chunk(**p.payload), float(p.score)) for p in res.points]
+        return [
+            (chunk, float(p.score))
+            for p in res.points
+            if p.payload and (chunk := Chunk(**p.payload)).owner_id == owner_id
+        ]
 
-    def delete_doc(self, doc_id: str) -> None:
+    def delete_doc(self, doc_id: str, owner_id: str = "local") -> None:
         self.client.delete(
             self.collection,
             points_selector=qm.FilterSelector(
-                filter=qm.Filter(must=[qm.FieldCondition(key="doc_id", match=qm.MatchValue(value=doc_id))])
+                filter=qm.Filter(must=[
+                    qm.FieldCondition(key="doc_id", match=qm.MatchValue(value=doc_id)),
+                    qm.FieldCondition(key="owner_id", match=qm.MatchValue(value=owner_id)),
+                ])
             ),
         )
 

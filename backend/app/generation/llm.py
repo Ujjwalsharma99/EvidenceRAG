@@ -16,14 +16,16 @@ Rules:
 5. Be concise: 2-6 sentences, plain language."""
 
 
-def build_context(chunks: list[RetrievedChunk]) -> str:
+def build_context(chunks: list[RetrievedChunk], owner_id: str) -> str:
+    if any(c.owner_id != owner_id for c in chunks):
+        raise ValueError("Answer context contains a document outside the verified owner scope")
     return "\n\n".join(
         f"[{i}] (source: {c.doc_name}, page {c.page})\n{c.text}" for i, c in enumerate(chunks, 1)
     )
 
 
 class AnswerGenerator(Protocol):
-    def generate(self, question: str, chunks: list[RetrievedChunk]) -> str: ...
+    def generate(self, question: str, chunks: list[RetrievedChunk], owner_id: str) -> str: ...
 
 
 class GeminiGenerator:
@@ -37,10 +39,10 @@ class GeminiGenerator:
         self.client = genai.Client(api_key=settings.gemini_api_key)
         self.model = settings.gemini_chat_model
 
-    def generate(self, question: str, chunks: list[RetrievedChunk]) -> str:
+    def generate(self, question: str, chunks: list[RetrievedChunk], owner_id: str) -> str:
         if not chunks:
             return NO_ANSWER
-        prompt = f"Sources:\n{build_context(chunks)}\n\nQuestion: {question}\nAnswer with citations:"
+        prompt = f"Sources:\n{build_context(chunks, owner_id)}\n\nQuestion: {question}\nAnswer with citations:"
         res = self.client.models.generate_content(
             model=self.model,
             contents=prompt,
@@ -54,7 +56,9 @@ class GeminiGenerator:
 class ExtractiveGenerator:
     """Offline fallback: picks the best-matching sentences from the top chunks and cites them."""
 
-    def generate(self, question: str, chunks: list[RetrievedChunk]) -> str:
+    def generate(self, question: str, chunks: list[RetrievedChunk], owner_id: str) -> str:
+        if any(c.owner_id != owner_id for c in chunks):
+            raise ValueError("Answer context contains a document outside the verified owner scope")
         from app.ingest.chunker import split_sentences
         from app.retrieval.bm25_index import tokenize
 

@@ -200,6 +200,44 @@ class SupabaseDocumentStore:
         if not response.is_success:
             raise DocumentStorageError("Supabase object deletion failed")
 
+    async def _upload_object(
+        self, client: httpx.AsyncClient, user: AuthenticatedUser, storage_path: str, content: bytes
+    ) -> None:
+        _, headers = self._identity(user)
+        try:
+            response = await client.post(
+                self._storage_url(storage_path),
+                headers={**headers, "Content-Type": "application/pdf", "x-upsert": "false"},
+                content=content,
+            )
+        except httpx.HTTPError:
+            raise DocumentStorageError("Supabase PDF restoration failed") from None
+        if not response.is_success:
+            raise DocumentStorageError("Supabase PDF restoration failed")
+
+    async def _object_exists(
+        self, client: httpx.AsyncClient, user: AuthenticatedUser, storage_path: str
+    ) -> bool:
+        _, headers = self._identity(user)
+        try:
+            async with client.stream(
+                "GET", self._storage_url(storage_path, download=True), headers=headers
+            ) as response:
+                if response.status_code == 404:
+                    return False
+                if not response.is_success:
+                    raise DocumentStorageError("Supabase PDF verification failed")
+                return True
+        except httpx.HTTPError:
+            raise DocumentStorageError("Supabase PDF verification failed") from None
+
+    async def _cleanup_uploaded_object(
+        self, client: httpx.AsyncClient, user: AuthenticatedUser, storage_path: str
+    ) -> None:
+        await self._delete_object(client, user, storage_path)
+        if await self._object_exists(client, user, storage_path):
+            raise DocumentStorageError("Supabase left the temporary PDF object in storage")
+
     async def upload_pdf(self, user: AuthenticatedUser, upload: UploadFile) -> DocumentRecord:
         """Validate, stream, and register a PDF in the verified owner's namespace."""
         owner_id, headers = self._identity(user)
@@ -222,17 +260,27 @@ class SupabaseDocumentStore:
                 )
             except UploadTooLarge:
                 try:
-                    await self._delete_object(client, user, storage_path)
+                    await self._cleanup_uploaded_object(client, user, storage_path)
                 except DocumentStorageError:
-                    pass
+                    raise DocumentStorageError(
+                        "Upload exceeded its limit and temporary object cleanup failed"
+                    ) from None
                 raise
             except httpx.HTTPError:
                 try:
-                    await self._delete_object(client, user, storage_path)
+                    await self._cleanup_uploaded_object(client, user, storage_path)
                 except DocumentStorageError:
-                    pass
+                    raise DocumentStorageError(
+                        "PDF upload failed and temporary object cleanup failed"
+                    ) from None
                 raise DocumentStorageError("Supabase PDF upload failed") from None
             if not storage_response.is_success:
+                try:
+                    await self._cleanup_uploaded_object(client, user, storage_path)
+                except DocumentStorageError:
+                    raise DocumentStorageError(
+                        "Supabase PDF upload failed and temporary object cleanup failed"
+                    ) from None
                 raise DocumentStorageError("Supabase PDF upload failed")
 
             row = {
@@ -256,9 +304,20 @@ class SupabaseDocumentStore:
                 return self._record(rows[0], owner_id)
             except (DocumentStorageError, httpx.HTTPError):
                 try:
-                    await self._delete_object(client, user, storage_path)
+                    try:
+                        await self.get_document(user, document_id)
+                    except DocumentNotFound:
+                        await self._cleanup_uploaded_object(client, user, storage_path)
+                    except DocumentStorageError:
+                        raise DocumentStorageError(
+                            "Document registration outcome is uncertain; manual reconciliation may be required"
+                        ) from None
+                    else:
+                        await self.delete_document(user, document_id)
                 except DocumentStorageError:
-                    pass
+                    raise DocumentStorageError(
+                        "Document registration failed and rollback could not be completed"
+                    ) from None
                 raise DocumentStorageError("Supabase document registration failed") from None
 
     async def list_documents(self, user: AuthenticatedUser) -> list[DocumentRecord]:
@@ -358,9 +417,12 @@ class SupabaseDocumentStore:
 
     async def delete_document(self, user: AuthenticatedUser, document_id: str | UUID) -> None:
         document = await self.get_document(user, document_id)
+        original_pdf = await self.download_pdf(user, document.id)
         owner_id, headers = self._identity(user)
         async with self._client() as client:
             await self._delete_object(client, user, document.storage_path)
+            if await self._object_exists(client, user, document.storage_path):
+                raise DocumentStorageError("Supabase did not remove the document PDF")
             params = {"id": f"eq.{document.id}", "owner_id": f"eq.{owner_id}"}
             try:
                 response = await client.delete(
@@ -369,6 +431,34 @@ class SupabaseDocumentStore:
                     params=params,
                 )
             except httpx.HTTPError:
-                raise DocumentStorageError("Supabase document deletion failed") from None
-        if not response.is_success or not self._rows(response):
-            raise DocumentNotFound("Document not found")
+                response = None
+            deleted = False
+            if response is not None and response.is_success:
+                try:
+                    deleted = bool(self._rows(response))
+                except DocumentStorageError:
+                    deleted = False
+            if not deleted:
+                # PostgREST may commit a delete and lose its response. If the
+                # row remains, restore its PDF before reporting the partial failure.
+                try:
+                    await self.get_document(user, document.id)
+                except DocumentNotFound:
+                    return
+                except DocumentStorageError:
+                    try:
+                        await self._upload_object(client, user, document.storage_path, original_pdf)
+                    except DocumentStorageError:
+                        raise DocumentStorageError(
+                            "Deletion outcome is uncertain and PDF restoration failed"
+                        ) from None
+                    raise DocumentStorageError(
+                        "Deletion outcome is uncertain; the PDF was restored"
+                    ) from None
+                try:
+                    await self._upload_object(client, user, document.storage_path, original_pdf)
+                except DocumentStorageError:
+                    raise DocumentStorageError(
+                        "Metadata deletion failed and PDF restoration failed"
+                    ) from None
+                raise DocumentStorageError("Metadata deletion failed; the PDF was restored") from None

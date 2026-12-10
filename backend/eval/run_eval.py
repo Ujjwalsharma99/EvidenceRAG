@@ -73,8 +73,8 @@ def eval_answers(pipe: RAGPipeline, qa: list[dict]) -> tuple[dict, list[dict]]:
     rows, details = [], []
     for row in qa:
         sources = pipe.retriever.retrieve(row["question"])
-        answer = pipe.generator.generate(row["question"], sources)
-        check = validate_citations(answer, sources)
+        answer = pipe.generator.generate(row["question"], sources, "local")
+        check = validate_citations(answer, sources, "local")
         markers = [int(m) for m in MARKER.findall(answer)]
         cited_keys = [(c.doc_name, c.page) for c in check["citations"]]
         cm = citation_metrics(markers, len(sources), cited_keys, row["_rel"])

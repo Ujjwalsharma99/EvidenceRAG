@@ -26,8 +26,16 @@ export default function DocumentPanel({ docs, selected, setSelected, onChange, d
 
   async function remove(id) {
     if (!confirm("Remove this document from the index?")) return;
-    await api.deleteDocument(id);
-    await onChange();
+    setBusy(true);
+    try {
+      await api.deleteDocument(id);
+      await onChange();
+      setMsg("Document removed.");
+    } catch (e) {
+      setMsg(e.message);
+    } finally {
+      setBusy(false);
+    }
   }
 
   const toggle = (id) =>
@@ -77,7 +85,7 @@ export default function DocumentPanel({ docs, selected, setSelected, onChange, d
               <span className="docname" title={d.doc_name}>{d.doc_name}</span>
             </label>
             <span className="meta">
-              {d.pages} pages · {d.chunks} chunks
+              {d.pages != null && d.chunks != null ? `${d.pages} pages · ${d.chunks} chunks` : d.status}
               <button className="link danger" onClick={() => remove(d.doc_id)}>remove</button>
             </span>
           </li>

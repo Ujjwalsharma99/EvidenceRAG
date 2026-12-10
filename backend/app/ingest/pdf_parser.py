@@ -1,5 +1,6 @@
 """PDF parsing: extract clean text page by page."""
 import re
+from io import BytesIO
 from pathlib import Path
 
 from pypdf import PdfReader
@@ -13,12 +14,15 @@ def _clean(text: str) -> str:
     return text.strip()
 
 
-def parse_pdf(path: str | Path) -> list[tuple[int, str]]:
+def parse_pdf(path: str | Path | bytes) -> list[tuple[int, str]]:
     """Return a list of (page_number, text) with 1-based page numbers.
 
     Pages with no extractable text (e.g. scanned images) are skipped.
     """
-    reader = PdfReader(str(path))
+    try:
+        reader = PdfReader(BytesIO(path)) if isinstance(path, bytes) else PdfReader(str(path))
+    except Exception:
+        raise ValueError("The PDF could not be parsed") from None
     pages: list[tuple[int, str]] = []
     for i, page in enumerate(reader.pages, start=1):
         try:
