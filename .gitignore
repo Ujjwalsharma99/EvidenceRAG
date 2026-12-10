@@ -55,3 +55,7 @@ output/
 .DS_Store
 .idea/
 .vscode/
+
+# Supabase CLI local state (project links, generated service versions, branches)
+supabase/.temp/
+supabase/.branches/

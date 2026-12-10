@@ -70,12 +70,7 @@ create trigger documents_updated_at
 
 -- Private bucket: only PDF objects, bounded by the application upload limit.
 insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
-values ('research-pdfs', 'research-pdfs', false, 52428800, array['application/pdf'])
-on conflict (id) do update
-set name = excluded.name,
-    public = false,
-    file_size_limit = excluded.file_size_limit,
-    allowed_mime_types = excluded.allowed_mime_types;
+values ('research-pdfs', 'research-pdfs', false, 52428800, array['application/pdf']);
 
 drop policy if exists research_pdfs_select_own on storage.objects;
 create policy research_pdfs_select_own
