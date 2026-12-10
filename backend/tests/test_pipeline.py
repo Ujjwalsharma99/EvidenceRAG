@@ -55,6 +55,85 @@ def test_citation_validation_flags_invalid_and_unsupported():
     assert support_score("bananas volcanic islands", src[0].text) == 0.0
 
 
+def test_irrelevant_temperature_number_cannot_support_an_indoor_cooling_question():
+    from app.generation.citations import validate_citations
+    from app.generation.llm import ExtractiveGenerator, NO_ANSWER
+
+    owner = "local"
+    question = "By how many degrees did the indoor temperature on the top floor fall after cool roofs?"
+    source = RetrievedChunk(
+        chunk_id="battery", doc_id="battery-doc", owner_id=owner,
+        doc_name="battery_recycling_review.pdf", page=1, chunk_index=0,
+        text="Pyrometallurgy smelts cells at temperatures above 1,400 degrees Celsius and recovers cobalt and nickel.",
+    )
+    answer = ExtractiveGenerator().generate(question, [source], owner)
+    assert answer == NO_ANSWER
+
+    check = validate_citations(
+        "Pyrometallurgy smelts cells above 1,400 degrees Celsius [1].",
+        [source], owner, question=question,
+    )
+    assert check["faithfulness"] == 0.0
+    assert not check["citations"][0].supported
+
+
+def test_pipeline_replaces_an_unrelated_generated_answer_with_no_answer(tmp_path):
+    from app.generation.llm import NO_ANSWER
+
+    class UnrelatedGenerator:
+        def generate(self, _question, _chunks, _owner_id):
+            return "Pyrometallurgy smelts cells above 1,400 degrees Celsius [1]."
+
+    owner = "local"
+    pipe = RAGPipeline(Settings(offline=True, data_dir=tmp_path), generator=UnrelatedGenerator(), persist=False)
+    try:
+        pipe.ingest_pages(
+            [(1, "This note records indoor temperature. Pyrometallurgy smelts cells above 1,400 degrees Celsius and recovers cobalt and nickel.")],
+            "battery-doc", "battery_recycling_review.pdf", owner,
+        )
+        result = pipe.ask("By how many degrees did the indoor temperature on the top floor fall after cool roofs?")
+        assert result.answer == NO_ANSWER
+        assert result.citations == []
+        assert result.faithfulness == 1.0
+    finally:
+        pipe.close()
+
+
+def test_numbers_and_units_alone_do_not_support_a_claim():
+    source = "Pyrometallurgy operates above 1,400 degrees Celsius."
+    assert support_score("Indoor temperatures fell by 1,400 degrees Celsius.", source) == 0.0
+    assert support_score("Lithium recovery was 93 percent.", "A yield of 93 percent was measured.") == 0.0
+
+
+def test_offline_answers_preserve_rooftop_and_lithium_facts(pipe):
+    roof = pipe.ask("How much did cool roofs reduce rooftop temperatures?")
+    lithium = pipe.ask("What percentage of lithium did hydrometallurgy recover?")
+
+    assert "11" in roof.answer
+    assert any(c.doc_name == "urban_heat_study.pdf" and c.page == 2 and c.supported for c in roof.citations)
+    assert "93" in lithium.answer
+    assert any(c.doc_name == "battery_recycling_review.pdf" and c.page == 2 and c.supported for c in lithium.citations)
+
+
+def test_mixed_document_answers_keep_claims_with_their_own_supported_sources():
+    from app.generation.citations import validate_citations
+    from app.generation.llm import ExtractiveGenerator, NO_ANSWER
+
+    owner = "123e4567-e89b-12d3-a456-426614174000"
+    sources = [
+        RetrievedChunk(chunk_id="roof", doc_id="roof-doc", owner_id=owner, doc_name="urban_heat_study.pdf", page=2, chunk_index=0, text="Cool roofs reduced rooftop temperatures by 11 degrees on average."),
+        RetrievedChunk(chunk_id="battery", doc_id="battery-doc", owner_id=owner, doc_name="battery_recycling_review.pdf", page=2, chunk_index=0, text="Hydrometallurgy recovered 93 percent of lithium in the pilot plant."),
+    ]
+    question = "What did cool roofs reduce and what percentage of lithium did hydrometallurgy recover?"
+    answer = ExtractiveGenerator().generate(question, sources, owner)
+    assert answer != NO_ANSWER
+    result = validate_citations(answer, sources, owner, question=question)
+    assert result["faithfulness"] == 1.0
+    assert {c.doc_name for c in result["citations"] if c.supported} == {
+        "urban_heat_study.pdf", "battery_recycling_review.pdf"
+    }
+
+
 @pytest.fixture
 def pipe(tmp_path):
     p = RAGPipeline(Settings(offline=True, data_dir=tmp_path))

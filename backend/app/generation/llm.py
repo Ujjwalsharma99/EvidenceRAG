@@ -60,14 +60,14 @@ class ExtractiveGenerator:
         if any(c.owner_id != owner_id for c in chunks):
             raise ValueError("Answer context contains a document outside the verified owner scope")
         from app.ingest.chunker import split_sentences
-        from app.retrieval.bm25_index import tokenize
+        from app.generation.evidence import answers_question, evidence_terms
 
-        q = set(tokenize(question))
+        q = evidence_terms(question)
         scored = []
         for i, c in enumerate(chunks[:3], 1):
             for s in split_sentences(c.text):
-                overlap = len(q & set(tokenize(s)))
-                if overlap:
+                overlap = len(q & evidence_terms(s))
+                if overlap >= 2 and answers_question(question, s):
                     scored.append((overlap, i, s))
         if not scored:
             return NO_ANSWER

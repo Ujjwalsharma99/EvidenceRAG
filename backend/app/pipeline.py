@@ -6,7 +6,7 @@ from pathlib import Path
 
 from app.config import Settings
 from app.generation.citations import validate_citations
-from app.generation.llm import AnswerGenerator, build_generator
+from app.generation.llm import AnswerGenerator, NO_ANSWER, build_generator
 from app.ingest.chunker import chunk_document, make_doc_id
 from app.ingest.pdf_parser import parse_pdf
 from app.models import AskResponse, Chunk, DocumentInfo
@@ -143,7 +143,10 @@ class RAGPipeline:
         if any(source.owner_id != owner_id for source in sources):
             raise RuntimeError("Retrieval returned a document outside the verified owner scope")
         answer = self.generator.generate(question, sources, owner_id)
-        check = validate_citations(answer, sources, owner_id)
+        check = validate_citations(answer, sources, owner_id, question=question)
+        if check["faithfulness"] < 1.0 or check["uncited_sentences"] or check["invalid_markers"]:
+            answer = NO_ANSWER
+            check = validate_citations(answer, sources, owner_id, question=question)
         return AskResponse(
             question=question,
             answer=answer,

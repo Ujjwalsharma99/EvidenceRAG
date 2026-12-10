@@ -83,6 +83,18 @@ class FakeSupabase:
                     self.documents.pop(row["id"], None)
                 return httpx.Response(200, json=matches)
 
+        if path == "/storage/v1/object/list/research-pdfs" and request.method == "POST":
+            body = json.loads(await request.aread())
+            folder = body.get("prefix", "")
+            search = body.get("search", "")
+            if folder != caller:
+                return httpx.Response(200, json=[])
+            return httpx.Response(200, json=[
+                {"name": key.removeprefix(f"{folder}/")}
+                for key in self.objects
+                if key.startswith(f"{folder}/") and search in key.rsplit("/", 1)[-1]
+            ])
+
         prefix = "/storage/v1/object/"
         if path.startswith(prefix):
             route = path[len(prefix):]

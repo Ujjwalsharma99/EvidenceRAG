@@ -145,7 +145,7 @@ Results are saved to `eval/results/report.md` and `report.json`.
 
 - **Recall@K:** share of relevant (document, page) pairs found in the top K results.
 - **MRR:** mean of 1 / rank of the first relevant result.
-- **Faithfulness:** share of factual answer sentences that are cited and whose cited source contains at least 50% of the sentence's content words.
+- **Faithfulness:** share of factual answer sentences that have a cited source with meaningful claim-term overlap and a minimum lexical match to the question. Units and bare numbers do not count as evidence by themselves.
 - **Citation validity:** share of `[n]` markers that point to a retrieved source.
 - **Citation precision:** share of cited sources that are labelled relevant.
 
@@ -170,6 +170,6 @@ pytest -q
 ## Notes and limits
 
 - Scanned (image-only) PDFs are rejected; OCR is not included.
-- The faithfulness score is a lexical-overlap check: fast and transparent, but it cannot detect paraphrased contradictions. An LLM-as-judge check is a natural next step.
+- The faithfulness score and offline answer filter are conservative lexical heuristics. They reduce obvious mismatches, including generic unit/number overlaps, but do not prove entailment or guarantee factual faithfulness; they can reject valid paraphrases and may miss subtle contradictions. Review evidence passages and citations for consequential use.
 - Standalone local evaluation can persist embedded Qdrant data under `backend/data/qdrant`; authenticated API requests always use ephemeral in-memory Qdrant/BM25 indexes and do not rely on that directory.
 - If you change `EMBED_DIM` or the embedding model, delete `backend/data/` and re-upload your documents.
